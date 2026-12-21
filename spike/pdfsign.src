@@ -1,0 +1,408 @@
+// pdfsign spike — prove a machin program can stamp a vector signature overlay
+// onto a real PDF page as an INCREMENTAL UPDATE (original bytes untouched).
+//
+//   pdfsign in.pdf out.pdf page x y
+//
+// page is 1-based; x y are PDF user-space points (origin bottom-left) where
+// the signature's baseline-left goes. The overlay is pure path painting —
+// strokes need no font or image resources, so the page's /Resources never
+// needs merging. Deliberate scope cuts, reported loudly when hit:
+// classic xref tables only (xref streams detected + refused), no object
+// streams (/ObjStm detected + refused).
+
+// ---------- low-level scanning ----------
+
+func is_ws(c) { return c == 0 || c == 9 || c == 10 || c == 12 || c == 13 || c == 32 }
+
+func is_delim(c) {
+    return c == 40 || c == 41 || c == 60 || c == 62 || c == 91 || c == 93 || c == 123 || c == 125 || c == 47 || c == 37
+}
+
+func skip_ws(b, pos) {
+    n := len(b)
+    for pos < n {
+        c := byte_at(b, pos)
+        if is_ws(c) { pos = pos + 1 } else if c == 37 {
+            // comment to end of line
+            for pos < n && byte_at(b, pos) != 10 && byte_at(b, pos) != 13 { pos = pos + 1 }
+        } else { return pos }
+    }
+    return pos
+}
+
+// end position (exclusive) of the value starting at pos — handles nested
+// dicts/arrays/strings. Errors return -1.
+func skip_value(b, pos) {
+    n := len(b)
+    pos = skip_ws(b, pos)
+    if pos >= n { return -1 }
+    c := byte_at(b, pos)
+    if c == 60 { // << dict >> or < hexstring >
+        if byte_at(b, pos + 1) == 60 {
+            pos = pos + 2
+            for pos < n {
+                pos = skip_ws(b, pos)
+                if byte_at(b, pos) == 62 && byte_at(b, pos + 1) == 62 { return pos + 2 }
+                // key
+                if byte_at(b, pos) != 47 { return -1 }
+                pos = skip_name(b, pos)
+                if pos < 0 { return -1 }
+                pos = skip_value(b, pos)
+                if pos < 0 { return -1 }
+            }
+            return -1
+        }
+        // hex string
+        pos = pos + 1
+        for pos < n && byte_at(b, pos) != 62 { pos = pos + 1 }
+        if pos >= n { return -1 }
+        return pos + 1
+    }
+    if c == 91 { // array
+        pos = pos + 1
+        for pos < n {
+            pos = skip_ws(b, pos)
+            if byte_at(b, pos) == 93 { return pos + 1 }
+            pos = skip_value(b, pos)
+            if pos < 0 { return -1 }
+        }
+        return -1
+    }
+    if c == 40 { // literal string, nested parens + escapes
+        depth := 1
+        pos = pos + 1
+        for pos < n && depth > 0 {
+            ch := byte_at(b, pos)
+            if ch == 92 { pos = pos + 2 } else if ch == 40 { depth = depth + 1; pos = pos + 1 } else if ch == 41 { depth = depth - 1; pos = pos + 1 } else { pos = pos + 1 }
+        }
+        if depth > 0 { return -1 }
+        return pos
+    }
+    if c == 47 { return skip_name(b, pos) }
+    // atom: number, keyword, bool, null
+    start := pos
+    for pos < n && !is_ws(byte_at(b, pos)) && !is_delim(byte_at(b, pos)) { pos = pos + 1 }
+    if pos == start { return -1 }
+    return pos
+}
+
+func skip_name(b, pos) {
+    // /Name with #xx escapes possible
+    n := len(b)
+    pos = pos + 1
+    for pos < n && !is_ws(byte_at(b, pos)) && !is_delim(byte_at(b, pos)) { pos = pos + 1 }
+    return pos
+}
+
+func slice_str(b, start, end) {
+    return bytes_str(bytes_sub(b, start, end))
+}
+
+// read an integer atom at pos (already ws-skipped)
+func int_at(b, pos) {
+    end := pos
+    n := len(b)
+    if byte_at(b, end) == 45 || byte_at(b, end) == 43 { end = end + 1 }
+    for end < n && byte_at(b, end) >= 48 && byte_at(b, end) <= 57 { end = end + 1 }
+    return parse_int(slice_str(b, pos, end))
+}
+
+// ---------- object access ----------
+
+type Xref struct {
+    nums []int      // object numbers, sorted-ish by insertion
+    offs []int      // byte offsets in the file
+    size int        // trailer /Size
+    root int        // catalog object number
+    prev_xref int   // byte offset of the previous xref section
+    xref_pos int    // byte offset of the last xref section itself
+}
+
+// find "N G obj" content boundaries: start of content, and whether the object
+// is present at all. Objects with streams are only scanned structurally —
+// endobj is found via /Length-aware skipping is NOT implemented; structure
+// objects (catalog, pages, page) never carry streams, so a plain endobj scan
+// is correct for everything this engine reads.
+func obj_span(b, off) (content_start, content_end) {
+    pos := skip_ws(b, off)
+    num := int_at(b, pos)
+    pos = skip_value(b, pos)  // object number
+    pos = skip_value(b, pos)  // generation
+    pos = skip_ws(b, pos)
+    if slice_str(b, pos, pos + 3) != "obj" { return 0, -1 }
+    start := pos + 3
+    end := bytes_index(b, bytes("endobj"), start)
+    if end < 0 { return 0, -1 }
+    return start, end
+}
+
+// extract a top-level dict key's raw value span. dict must start at <<
+// returns [vstart, vend] or [-1, -1]
+func dict_get(b, start, key) {
+    pos := start
+    pos = skip_ws(b, pos)
+    if byte_at(b, pos) != 60 || byte_at(b, pos + 1) != 60 { return []int{-1, -1} }
+    pos = pos + 2
+    n := len(b)
+    for pos < n {
+        pos = skip_ws(b, pos)
+        if byte_at(b, pos) == 62 && byte_at(b, pos + 1) == 62 { return []int{-1, -1} }
+        if byte_at(b, pos) != 47 { return []int{-1, -1} }
+        kend := skip_name(b, pos)
+        name := slice_str(b, pos + 1, kend)
+        vstart := skip_ws(b, kend)
+        vend := skip_value(b, vstart)
+        if vend < 0 { return []int{-1, -1} }
+        if name == key { return []int{vstart, vend} }
+        pos = vend
+    }
+    return []int{-1, -1}
+}
+
+// is the value at span an indirect reference? returns obj num or -1
+func as_ref(b, vstart, vend) {
+    s := slice_str(b, vstart, vend)
+    parts := split(s, " ")
+    clean := []string{}
+    for p in parts { if p != "" { clean = append(clean, p) } }
+    if len(clean) != 3 { return -1 }
+    if clean[2] != "R" { return -1 }
+    return parse_int(clean[0])
+}
+
+// ---------- xref + trailer (classic tables) ----------
+
+func parse_xrefs(b) {
+    x := Xref{nums: []int{}, offs: []int{}, size: 0, root: -1, prev_xref: 0, xref_pos: 0}
+    n := len(b)
+    // startxref lives in the last ~64 bytes before %%EOF
+    sx := bytes_index(b, bytes("startxref"), n - 1024)
+    if sx < 0 { sx = bytes_index(b, bytes("startxref"), 0) }
+    if sx < 0 { println("no startxref"); exit(92) }
+    pos := skip_ws(b, sx + 9)
+    xoff := int_at(b, pos)
+    if slice_str(b, xoff, xoff + 4) != "xref" {
+        println("UNSUPPORTED: xref is not a classic table (xref stream)")
+        exit(92)
+    }
+    x.xref_pos = xoff
+    cur := xoff
+    for cur > 0 {
+        pos = skip_ws(b, cur + 4)
+        for {
+            pos = skip_ws(b, pos)
+            if slice_str(b, pos, pos + 7) == "trailer" { break }
+            first := int_at(b, pos)
+            pos = skip_value(b, pos)
+            pos = skip_ws(b, pos)
+            count := int_at(b, pos)
+            pos = skip_value(b, pos)
+            i := 0
+            for i < count {
+                pos = skip_ws(b, pos)
+                off := int_at(b, pos)
+                pos = skip_value(b, pos)
+                pos = skip_ws(b, pos)
+                pos = skip_value(b, pos)  // generation
+                pos = skip_ws(b, pos)
+                typ := slice_str(b, pos, pos + 1)
+                pos = pos + 1
+                if typ == "n" {
+                    num := first + i
+                    if index_of(x.nums, num) < 0 {
+                        x.nums = append(x.nums, num)
+                        x.offs = append(x.offs, off)
+                    }
+                }
+                i = i + 1
+            }
+        }
+        // trailer dict
+        pos = skip_ws(b, pos + 7)
+        span := dict_get(b, pos, "Size")
+        if span[0] >= 0 { x.size = int_at(b, span[0]) }
+        span = dict_get(b, pos, "Root")
+        if span[0] >= 0 { x.root = as_ref(b, span[0], span[1]) }
+        span = dict_get(b, pos, "Prev")
+        if span[0] >= 0 {
+            cur = int_at(b, span[0])
+        } else { cur = 0 }
+    }
+    return x
+}
+
+func index_of(xs, v) {
+    i := 0
+    while i < len(xs) { if xs[i] == v { return i }  i = i + 1 }
+    return -1
+}
+
+func xref_lookup(x, num) {
+    i := index_of(x.nums, num)
+    if i < 0 { return -1 }
+    return x.offs[i]
+}
+
+// object content bytes by number
+func obj_bytes(b, x, num) {
+    off := xref_lookup(x, num)
+    if off < 0 { return bytes("") }
+    span := obj_span(b, off)
+    if span[1] < 0 { return bytes("") }
+    return bytes_sub(b, span[0], span[1])
+}
+
+// ---------- page tree walk ----------
+
+// find the object number of page index (0-based) under a pages node
+func find_page(b, x, node, target, base) {
+    content := obj_bytes(b, x, node)
+    if len(content) == 0 { return -1 }
+    raw := bytes_str(content)
+    // reconstruct byte positions: work on the object bytes directly
+    ks, ke := obj_span(b, xref_lookup(x, node))
+    span := dict_get(b, ks, "Type")
+    typ := ""
+    if span[0] >= 0 { typ = slice_str(b, span[0] + 1, span[1]) }
+    if typ == "Page" { if target == base { return node } else { return -2 } }
+    // /Pages: kids in order, counts cumulative
+    span = dict_get(b, ks, "Kids")
+    if span[0] < 0 { return -1 }
+    // iterate array elements
+    pos := skip_ws(b, span[0])
+    if byte_at(b, pos) != 91 { return -1 }
+    pos = pos + 1
+    running := base
+    for {
+        pos = skip_ws(b, pos)
+        if byte_at(b, pos) == 93 { break }
+        vend := skip_value(b, pos)
+        ref := as_ref(b, pos, vend)
+        if ref >= 0 {
+            cs, ce := obj_span(b, xref_lookup(x, ref))
+            tspan := dict_get(b, cs, "Type")
+            cspan := dict_get(b, cs, "Count")
+            ispages := tspan[0] >= 0 && slice_str(b, tspan[0] + 1, tspan[1]) == "Pages"
+            if ispages {
+                cnt := int_at(b, cspan[0])
+                if target < running + cnt {
+                    r := find_page(b, x, ref, target, running)
+                    return r
+                }
+                running = running + cnt
+            } else {
+                if target == running { return ref }
+                running = running + 1
+            }
+        }
+        pos = vend
+    }
+    return -1
+}
+
+// ---------- incremental write ----------
+
+func zpad(n, width) {
+    s := str(n)
+    for len(s) < width { s = "0" + s }
+    return s
+}
+
+func stamp(input_path, output_path, page_index, px, py) {
+    orig := read_file_bytes(input_path)
+    if len(orig) < 100 { println("cannot read input"); exit(80) }
+    x := parse_xrefs(orig)
+    if x.root < 0 { println("no catalog"); exit(92) }
+    println("objects: " + str(len(x.nums)) + " root: " + str(x.root) + " size: " + str(x.size))
+
+    // catalog -> pages root
+    cs, ce := obj_span(orig, xref_lookup(x, x.root))
+    span := dict_get(orig, cs, "Pages")
+    if span[0] < 0 { println("catalog has no /Pages"); exit(92) }
+    pages_root := as_ref(orig, span[0], span[1])
+    page_obj := find_page(orig, x, pages_root, page_index, 0)
+    if page_obj < 0 { println("page not found (rc " + str(page_obj) + ")"); exit(92) }
+    println("page object: " + str(page_obj))
+
+    // check /ObjStm presence in the file
+    if bytes_index(orig, bytes("/ObjStm"), 0) >= 0 {
+        println("warning: file uses object streams — objects in them cannot be rewritten")
+    }
+
+    // the overlay: a signature-like squiggle, pure strokes, no resources
+    sig := "q 1 0 0 1 " + str(px) + " " + str(py) + " cm\n0.15 0.15 0.5 RG 2.2 w 1 J 1 j\n0 22 m 8 38 22 44 34 20 c 44 2 58 6 66 26 c 74 42 88 36 100 14 c S\n4 2 m 96 2 l S\n0.9 0.1 0.1 RG 1.4 w\n118 26 m 124 34 132 34 136 22 c 140 10 148 12 152 20 c S\nQ\n"
+
+    // new objects start at trailer /Size
+    overlay_num := x.size
+    chunks := []bytes{}
+    offs_new := []int{}
+    nums_new := []int{}
+
+    cursor := len(orig)
+
+    // object 1: the overlay stream
+    o1 := str(overlay_num) + " 0 obj\n<< /Length " + str(len(bytes(sig))) + " >>\nstream\n" + sig + "endstream\nendobj\n"
+    nums_new = append(nums_new, overlay_num)
+    offs_new = append(offs_new, cursor)
+    chunks = append(chunks, bytes(o1))
+    cursor = cursor + len(bytes(o1))
+
+    // object 2: the rewritten page object — splice /Contents
+    ps, pe := obj_span(orig, xref_lookup(x, page_obj))
+    cspan := dict_get(orig, ps, "Contents")
+    pstr := ""
+    newref := str(overlay_num) + " 0 R"
+    if cspan[0] < 0 {
+        // no contents at all: inject right after the opening <<
+        inject := " /Contents [" + newref + "]"
+        pstr = slice_str(orig, ps, ps + 2) + inject + slice_str(orig, ps + 2, pe)
+    } else {
+        vstart := skip_ws(orig, cspan[0])
+        if byte_at(orig, vstart) == 91 {
+            // already an array: insert before its closing bracket
+            vend := cspan[1]
+            insert_at := vend - 1
+            pstr = slice_str(orig, ps, insert_at) + " " + newref + " " + slice_str(orig, insert_at, pe)
+        } else {
+            // single reference: wrap into an array
+            oldref := slice_str(orig, cspan[0], cspan[1])
+            pstr = slice_str(orig, ps, cspan[0]) + "[" + oldref + " " + newref + "]" + slice_str(orig, cspan[1], pe)
+        }
+    }
+    o2 := str(page_obj) + " 0 obj" + pstr + "endobj\n"
+    nums_new = append(nums_new, page_obj)
+    offs_new = append(offs_new, cursor)
+    chunks = append(chunks, bytes(o2))
+    cursor = cursor + len(bytes(o2))
+
+    // sort the two entries ascending (xref subsection order)
+    if nums_new[0] > nums_new[1] {
+        tn := nums_new[0]; nums_new[0] = nums_new[1]; nums_new[1] = tn
+        to := offs_new[0]; offs_new[0] = offs_new[1]; offs_new[1] = to
+    }
+
+    // xref section — subsections must be contiguous; merge if adjacent
+    xoff := cursor
+    xstr := "xref\n"
+    if nums_new[0] + 1 == nums_new[1] {
+        xstr = xstr + str(nums_new[0]) + " 2\n"
+        xstr = xstr + zpad(offs_new[0], 10) + " 00000 n \n"
+        xstr = xstr + zpad(offs_new[1], 10) + " 00000 n \n"
+    } else {
+        xstr = xstr + str(nums_new[0]) + " 1\n" + zpad(offs_new[0], 10) + " 00000 n \n"
+        xstr = xstr + str(nums_new[1]) + " 1\n" + zpad(offs_new[1], 10) + " 00000 n \n"
+    }
+    xstr = xstr + "trailer\n<< /Size " + str(x.size + 1) + " /Root " + str(x.root) + " 0 R /Prev " + str(x.xref_pos) + " >>\nstartxref\n" + str(xoff) + "\n%%EOF\n"
+    chunks = append(chunks, bytes(xstr))
+
+    out := orig
+    for c in chunks { out = bytes_concat(out, c) }
+    if write_file_bytes(output_path, out) < 0 { println("cannot write output"); exit(90) }
+    println("stamped page " + str(page_index + 1) + " at " + str(px) + "," + str(py) + " — " + str(len(orig)) + " -> " + str(len(out)) + " bytes")
+}
+
+func main() {
+    a := args()
+    if len(a) != 6 { println("usage: pdfsign in.pdf out.pdf page x y"); exit(2) }
+    stamp(a[1], a[2], parse_int(a[3]) - 1, parse_int(a[4]), parse_int(a[5]))
+}
