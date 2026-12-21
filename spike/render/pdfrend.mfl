@@ -1,0 +1,726 @@
+// pdfrend.mfl — spike: render page 1 of a PDF to a PPM, pure machin.
+// Text-only for now: vector ops are tokenized and counted but not painted
+// (the corpus page is clips + text; the counts printed at the end say
+// exactly what was skipped). Fonts: embedded subset TrueType via freetype
+// (ftshim.c), advances from the PDF /Widths array per spec.
+
+extern "ftshim" {
+    cflags "-L/home/jarancibia/ai/machin-sign/spike/render"
+    link "ftshim"
+    link "freetype"
+    fn ms_face_new(ptr, int) int
+    fn ms_char_index(int, int) int
+    fn ms_raster(int, int, int, ptr, ptr) int
+}
+
+// ---------- pdf parsing (copied from spike/pdfsign.mfl — proven) ----------
+
+func is_ws(c) { return c == 0 || c == 9 || c == 10 || c == 12 || c == 13 || c == 32 }
+
+func is_delim(c) {
+    return c == 40 || c == 41 || c == 60 || c == 62 || c == 91 || c == 93 || c == 123 || c == 125 || c == 47 || c == 37
+}
+
+func skip_ws(b, pos) {
+    n := len(b)
+    for pos < n {
+        c := byte_at(b, pos)
+        if is_ws(c) { pos = pos + 1 } else if c == 37 {
+            for pos < n && byte_at(b, pos) != 10 && byte_at(b, pos) != 13 { pos = pos + 1 }
+        } else { return pos }
+    }
+    return pos
+}
+
+func skip_name(b, pos) {
+    n := len(b)
+    pos = pos + 1
+    for pos < n && !is_ws(byte_at(b, pos)) && !is_delim(byte_at(b, pos)) { pos = pos + 1 }
+    return pos
+}
+
+func skip_value(b, pos) {
+    n := len(b)
+    pos = skip_ws(b, pos)
+    if pos >= n { return -1 }
+    c := byte_at(b, pos)
+    if c == 60 {
+        if byte_at(b, pos + 1) == 60 {
+            pos = pos + 2
+            for pos < n {
+                pos = skip_ws(b, pos)
+                if byte_at(b, pos) == 62 && byte_at(b, pos + 1) == 62 { return pos + 2 }
+                if byte_at(b, pos) != 47 { return -1 }
+                pos = skip_name(b, pos)
+                if pos < 0 { return -1 }
+                pos = skip_value(b, pos)
+                if pos < 0 { return -1 }
+            }
+            return -1
+        }
+        pos = pos + 1
+        for pos < n && byte_at(b, pos) != 62 { pos = pos + 1 }
+        if pos >= n { return -1 }
+        return pos + 1
+    }
+    if c == 91 {
+        pos = pos + 1
+        for pos < n {
+            pos = skip_ws(b, pos)
+            if byte_at(b, pos) == 93 { return pos + 1 }
+            pos = skip_value(b, pos)
+            if pos < 0 { return -1 }
+        }
+        return -1
+    }
+    if c == 40 {
+        depth := 1
+        pos = pos + 1
+        for pos < n && depth > 0 {
+            ch := byte_at(b, pos)
+            if ch == 92 { pos = pos + 2 } else if ch == 40 { depth = depth + 1; pos = pos + 1 } else if ch == 41 { depth = depth - 1; pos = pos + 1 } else { pos = pos + 1 }
+        }
+        if depth > 0 { return -1 }
+        return pos
+    }
+    if c == 47 { return skip_name(b, pos) }
+    start := pos
+    for pos < n && !is_ws(byte_at(b, pos)) && !is_delim(byte_at(b, pos)) { pos = pos + 1 }
+    if pos == start { return -1 }
+    end := pos
+    digits := true
+    i := start
+    for i < end { if byte_at(b, i) < 48 || byte_at(b, i) > 57 { digits = false }  i = i + 1 }
+    if digits {
+        p2 := skip_ws(b, end)
+        if p2 < n && byte_at(b, p2) >= 48 && byte_at(b, p2) <= 57 {
+            e2 := p2
+            for e2 < n && byte_at(b, e2) >= 48 && byte_at(b, e2) <= 57 { e2 = e2 + 1 }
+            p3 := skip_ws(b, e2)
+            if p3 < n && byte_at(b, p3) == 82 && (p3 + 1 >= n || is_ws(byte_at(b, p3 + 1)) || is_delim(byte_at(b, p3 + 1))) {
+                return p3 + 1
+            }
+        }
+    }
+    return end
+}
+
+func slice_str(b, start, end) {
+    return bytes_str(bytes_sub(b, start, end))
+}
+
+func int_at(b, pos) {
+    end := pos
+    n := len(b)
+    if byte_at(b, end) == 45 || byte_at(b, end) == 43 { end = end + 1 }
+    for end < n && byte_at(b, end) >= 48 && byte_at(b, end) <= 57 { end = end + 1 }
+    return parse_int(slice_str(b, pos, end))
+}
+
+type Xref struct {
+    nums []int
+    offs []int
+    size int
+    root int
+    prev_xref int
+    xref_pos int
+}
+
+func obj_span(b, off) {
+    pos := skip_ws(b, off)
+    pos = skip_value(b, pos)
+    pos = skip_value(b, pos)
+    pos = skip_ws(b, pos)
+    if slice_str(b, pos, pos + 3) != "obj" { return []int{0, -1} }
+    start := pos + 3
+    end := bytes_index(b, bytes("endobj"), start)
+    if end < 0 { return []int{0, -1} }
+    return []int{start, end}
+}
+
+func dict_get(b, start, key) {
+    pos := start
+    pos = skip_ws(b, pos)
+    if byte_at(b, pos) != 60 || byte_at(b, pos + 1) != 60 { return []int{-1, -1} }
+    pos = pos + 2
+    n := len(b)
+    for pos < n {
+        pos = skip_ws(b, pos)
+        if byte_at(b, pos) == 62 && byte_at(b, pos + 1) == 62 { return []int{-1, -1} }
+        if byte_at(b, pos) != 47 { return []int{-1, -1} }
+        kend := skip_name(b, pos)
+        name := slice_str(b, pos + 1, kend)
+        vstart := skip_ws(b, kend)
+        vend := skip_value(b, vstart)
+        if vend < 0 { return []int{-1, -1} }
+        if name == key { return []int{vstart, vend} }
+        pos = vend
+    }
+    return []int{-1, -1}
+}
+
+func as_ref(b, vstart, vend) {
+    s := slice_str(b, vstart, vend)
+    parts := split(s, " ")
+    clean := []string{}
+    for _, p := range parts { if p != "" { clean = append(clean, p) } }
+    if len(clean) != 3 { return -1 }
+    if clean[2] != "R" { return -1 }
+    return parse_int(clean[0])
+}
+
+func parse_xrefs(b) {
+    x := Xref{nums: []int{}, offs: []int{}, size: 0, root: -1, prev_xref: 0, xref_pos: 0}
+    n := len(b)
+    sx := -1
+    scan := 0
+    for {
+        hit := bytes_index(b, bytes("startxref"), scan)
+        if hit < 0 { break }
+        sx = hit
+        scan = hit + 1
+    }
+    if sx < 0 { println("no startxref"); exit(92) }
+    pos := skip_ws(b, sx + 9)
+    xoff := int_at(b, pos)
+    if slice_str(b, xoff, xoff + 4) != "xref" {
+        println("UNSUPPORTED: xref is not a classic table (xref stream)")
+        exit(92)
+    }
+    x.xref_pos = xoff
+    cur := xoff
+    for cur > 0 {
+        pos = skip_ws(b, cur + 4)
+        for {
+            pos = skip_ws(b, pos)
+            if slice_str(b, pos, pos + 7) == "trailer" { break }
+            first := int_at(b, pos)
+            pos = skip_value(b, pos)
+            pos = skip_ws(b, pos)
+            count := int_at(b, pos)
+            pos = skip_value(b, pos)
+            i := 0
+            for i < count {
+                pos = skip_ws(b, pos)
+                off := int_at(b, pos)
+                pos = skip_value(b, pos)
+                pos = skip_ws(b, pos)
+                pos = skip_value(b, pos)
+                pos = skip_ws(b, pos)
+                typ := slice_str(b, pos, pos + 1)
+                pos = pos + 1
+                if typ == "n" {
+                    num := first + i
+                    if index_of(x.nums, num) < 0 {
+                        x.nums = append(x.nums, num)
+                        x.offs = append(x.offs, off)
+                    }
+                }
+                i = i + 1
+            }
+        }
+        pos = skip_ws(b, pos + 7)
+        span := dict_get(b, pos, "Size")
+        if span[0] >= 0 && x.size == 0 { x.size = int_at(b, span[0]) }
+        span = dict_get(b, pos, "Root")
+        if span[0] >= 0 && x.root < 0 { x.root = as_ref(b, span[0], span[1]) }
+        span = dict_get(b, pos, "Prev")
+        if span[0] >= 0 {
+            cur = int_at(b, span[0])
+        } else { cur = 0 }
+    }
+    return x
+}
+
+func index_of(xs, v) {
+    i := 0
+    for i < len(xs) { if xs[i] == v { return i }  i = i + 1 }
+    return -1
+}
+
+func xref_lookup(x, num) {
+    i := index_of(x.nums, num)
+    if i < 0 { return -1 }
+    return x.offs[i]
+}
+
+func obj_bytes(b, x, num) {
+    off := xref_lookup(x, num)
+    if off < 0 { return bytes("") }
+    span := obj_span(b, off)
+    if span[1] < 0 { return bytes("") }
+    return bytes_sub(b, span[0], span[1])
+}
+
+func obj_start(b, x, num) {
+    off := xref_lookup(x, num)
+    if off < 0 { return -1 }
+    span := obj_span(b, off)
+    return span[0]
+}
+
+func find_page(b, x, node, target, base) {
+    content := obj_bytes(b, x, node)
+    if len(content) == 0 { return -1 }
+    raw := bytes_str(content)
+    // reconstruct byte positions: work on the object bytes directly
+    ksp := obj_span(b, xref_lookup(x, node))
+    ks := ksp[0]
+    span := dict_get(b, ks, "Type")
+    typ := ""
+    if span[0] >= 0 { typ = slice_str(b, span[0] + 1, span[1]) }
+    if typ == "Page" { if target == base { return node } else { return -2 } }
+    // /Pages: kids in order, counts cumulative
+    span = dict_get(b, ks, "Kids")
+    if span[0] < 0 { return -1 }
+    // iterate array elements
+    pos := skip_ws(b, span[0])
+    if byte_at(b, pos) != 91 { return -1 }
+    pos = pos + 1
+    running := base
+    for {
+        pos = skip_ws(b, pos)
+        if byte_at(b, pos) == 93 { break }
+        vend := skip_value(b, pos)
+        ref := as_ref(b, pos, vend)
+        if ref >= 0 {
+            csp := obj_span(b, xref_lookup(x, ref))
+            cs := csp[0]
+            tspan := dict_get(b, cs, "Type")
+            cspan := dict_get(b, cs, "Count")
+            ispages := tspan[0] >= 0 && slice_str(b, tspan[0] + 1, tspan[1]) == "Pages"
+            if ispages {
+                cnt := int_at(b, cspan[0])
+                if target < running + cnt {
+                    r := find_page(b, x, ref, target, running)
+                    return r
+                }
+                running = running + cnt
+            } else {
+                if target == running { return ref }
+                running = running + 1
+            }
+        }
+        pos = vend
+    }
+    return -1
+}
+
+// ---------- streams ----------
+
+// extract (and inflate) a stream object's data. objnum must be a stream object.
+func stream_bytes(b, x, num) {
+    start := obj_start(b, x, num)
+    if start < 0 { return bytes("") }
+    // dict part is everything up to the stream keyword
+    skw := bytes_index(b, bytes("stream"), start)
+    if skw < 0 { return bytes("") }
+    // /Length — direct or indirect
+    lspan := dict_get(b, start, "Length")
+    length := 0
+    if lspan[0] >= 0 {
+        ref := as_ref(b, lspan[0], lspan[1])
+        if ref >= 0 {
+            rb := obj_bytes(b, x, ref)
+            length = parse_int(bytes_str(rb))
+        } else {
+            length = int_at(b, lspan[0])
+        }
+    }
+    data_start := skw + 6
+    if byte_at(b, data_start) == 13 { data_start = data_start + 1 }
+    if byte_at(b, data_start) == 10 { data_start = data_start + 1 }
+    raw := bytes_sub(b, data_start, data_start + length)
+    fspan := dict_get(b, start, "Filter")
+    if fspan[0] >= 0 && bytes_index(bytes_sub(b, fspan[0], fspan[1]), bytes("FlateDecode"), 0) >= 0 {
+        return zlib_decompress(raw)
+    }
+    return raw
+}
+
+// ---------- fonts ----------
+
+type Font struct {
+    name string
+    first int
+    widths []int
+    face int      // freetype handle index, -1 until loaded
+}
+
+// parse a /Widths array [600 600 ...] into ints
+func parse_widths(b, start, end) {
+    out := []int{}
+    pos := skip_ws(b, start)
+    if byte_at(b, pos) != 91 { return out }
+    pos = pos + 1
+    for pos < end {
+        pos = skip_ws(b, pos)
+        if pos >= end || byte_at(b, pos) == 93 { break }
+        vend := skip_value(b, pos)
+        out = append(out, int_at(b, pos))
+        pos = vend
+    }
+    return out
+}
+
+// resolve a possibly-indirect dict value to its object content start position in b.
+// returns [start, end] positions of the resolved object bytes within their owner:
+// for direct values, the span inside b; for refs we re-scan the target object in b.
+func resolve_dict(b, x, vstart, vend) {
+    ref := as_ref(b, vstart, vend)
+    if ref < 0 { return []int{vstart, vend} }
+    st := obj_start(b, x, ref)
+    if st < 0 { return []int{-1, -1} }
+    return []int{st, st + len(obj_bytes(b, x, ref))}
+}
+
+// ---------- the page model ----------
+
+// ---------- content interpretation ----------
+
+// composite one coverage bitmap into the rgba target with a fill color.
+// target: ptr to rgba pixels; tw: target width in px.
+func blit(target, tw, th, cov, gw, gh, ox, oy, fr, fg, fb) {
+    yy := 0
+    for yy < gh {
+        ty := oy + yy
+        if ty >= 0 && ty < th {
+            xx := 0
+            for xx < gw {
+                tx := ox + xx
+                if tx >= 0 && tx < tw {
+                    c := peek_u8(cov, yy * gw + xx)
+                    if c > 0 {
+                        off := (ty * tw + tx) * 4
+                        inv := 255 - c
+                        r := (fr * c + peek_u8(target, off) * inv) / 255
+                        g := (fg * c + peek_u8(target, off + 1) * inv) / 255
+                        bl := (fb * c + peek_u8(target, off + 2) * inv) / 255
+                        poke_u8(target, off, r)
+                        poke_u8(target, off + 1, g)
+                        poke_u8(target, off + 2, bl)
+                    }
+                }
+                xx = xx + 1
+            }
+        }
+        yy = yy + 1
+    }
+}
+
+func hexval(c) {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    return 0
+}
+
+func main() {
+    if len(args()) < 3 + 1 {
+        println("usage: pdfrend file.pdf out.ppm [page] [scale]")
+        exit(2)
+    }
+    path := args()[1]
+    out := args()[2]
+    page_wanted := 0
+    if len(args()) > 3 { page_wanted = parse_int(args()[3]) }
+    scale := 2.0
+    if len(args()) > 4 { scale = parse_float(args()[4]) }
+
+    b := read_file_bytes(path)
+    if len(b) == 0 { println("cannot read " + path); exit(92) }
+    x := parse_xrefs(b)
+
+    // page tree: catalog /Pages -> kids; pick page_wanted among the kids' Page leaves
+    root_start := obj_start(b, x, x.root)
+    pspan := dict_get(b, root_start, "Pages")
+    if pspan[0] < 0 { println("no /Pages"); exit(92) }
+    pages_ref := as_ref(b, pspan[0], pspan[1])
+    // walk kids recursively for the target index — reuse pdfsign's find_page
+    pg := find_page(b, x, pages_ref, page_wanted, 0)
+    if pg < 0 { println("page not found"); exit(92) }
+    pg_start := obj_start(b, x, pg)
+
+    // MediaBox: page or inherited from the pages node
+    mb := dict_get(b, pg_start, "MediaBox")
+    if mb[0] < 0 {
+        pn_start := obj_start(b, x, pages_ref)
+        mb = dict_get(b, pn_start, "MediaBox")
+    }
+    // [0 0 w h]
+    mpos := skip_ws(b, mb[0])
+    mpos = mpos + 1  // [
+    v1e := skip_value(b, mpos)
+    x0 := parse_float(slice_str(b, mpos, v1e))
+    mpos = skip_ws(b, v1e)
+    v2e := skip_value(b, mpos)
+    y0 := parse_float(slice_str(b, mpos, v2e))
+    mpos = skip_ws(b, v2e)
+    v3e := skip_value(b, mpos)
+    pw := parse_float(slice_str(b, mpos, v3e))
+    mpos = skip_ws(b, v3e)
+    v4e := skip_value(b, mpos)
+    ph := parse_float(slice_str(b, mpos, v4e))
+    pw = pw - x0
+    ph = ph - y0
+    println("page " + str(pg) + " mediabox " + str(pw) + "x" + str(ph))
+
+    // resources: page's own or inherited
+    rs := dict_get(b, pg_start, "Resources")
+    if rs[0] < 0 {
+        pn_start := obj_start(b, x, pages_ref)
+        rs = dict_get(b, pn_start, "Resources")
+    }
+    rres := resolve_dict(b, x, rs[0], rs[1])
+    fdict := dict_get(b, rres[0], "Font")
+    fonts := []Font{}
+    if fdict[0] >= 0 {
+        fres := resolve_dict(b, x, fdict[0], fdict[1])
+        // iterate font dict entries: /F1 9 0 R ...
+        pos := skip_ws(b, fres[0])
+        pos = pos + 2  // <<
+        for {
+            pos = skip_ws(b, pos)
+            if byte_at(b, pos) == 62 { break }
+            if byte_at(b, pos) != 47 { break }
+            kend := skip_name(b, pos)
+            fname := slice_str(b, pos + 1, kend)
+            vstart := skip_ws(b, kend)
+            vend := skip_value(b, vstart)
+            fref := as_ref(b, vstart, vend)
+            if fref >= 0 {
+                fo_start := obj_start(b, x, fref)
+                fc := int_at(b, dict_get(b, fo_start, "FirstChar")[0])
+                wspan := dict_get(b, fo_start, "Widths")
+                widths := parse_widths(b, wspan[0], wspan[1])
+                // font file: FontDescriptor -> FontFile2
+                fdspan := dict_get(b, fo_start, "FontDescriptor")
+                fdref := as_ref(b, fdspan[0], fdspan[1])
+                fd_start := obj_start(b, x, fdref)
+                ff := dict_get(b, fd_start, "FontFile2")
+                if ff[0] < 0 { ff = dict_get(b, fd_start, "FontFile3") }
+                if ff[0] < 0 { ff = dict_get(b, fd_start, "FontFile") }
+                ffref := as_ref(b, ff[0], ff[1])
+                fbytes := stream_bytes(b, x, ffref)
+                face := -1
+                if len(fbytes) > 0 {
+                    // freetype does not copy the buffer: leak it deliberately
+                    p := alloc(len(fbytes))
+                    poke_bytes(p, 0, fbytes)
+                    face = ms_face_new(p, len(fbytes))
+                }
+                fnt := Font{name: fname, first: fc, widths: widths, face: face}
+                fonts = append(fonts, fnt)
+                println("font " + fname + ": first=" + str(fc) + " widths=" + str(len(widths)) + " face=" + str(face) + " filebytes=" + str(len(fbytes)))
+            }
+            pos = vend
+        }
+    }
+
+    // content stream
+    cs := dict_get(b, pg_start, "Contents")
+    cref := as_ref(b, cs[0], cs[1])
+    content := stream_bytes(b, x, cref)
+    println("content stream: " + str(len(content)) + " bytes")
+
+    // ----- interpret -----
+    tw := int(pw * scale)
+    th := int(ph * scale)
+    target := alloc(tw * th * 4)
+    // white background
+    i := 0
+    for i < tw * th {
+        poke_u8(target, i * 4, 255)
+        poke_u8(target, i * 4 + 1, 255)
+        poke_u8(target, i * 4 + 2, 255)
+        poke_u8(target, i * 4 + 3, 255)
+        i = i + 1
+    }
+
+    // operand stack: parallel arrays — kinds 0 number, 1 name, 2 hexstring, 3 litstring
+    ok := []int{}
+    of := []float{}
+    os_ := []int{}  // start pos in content for names/strings
+    oe := []int{}   // end pos
+
+    // text state
+    cur_font := -1
+    font_size := 0.0
+    tlm_x := 0.0
+    tlm_y := 0.0
+    tm_x := 0.0
+    tm_y := 0.0
+    fr := 0
+    fg := 0
+    fb := 0
+
+    skipped := ""
+
+    // tokenize+interpret in one pass
+    pos := 0
+    n := len(content)
+    glyphbufsz := 128 * 128
+    glyphbuf := alloc(glyphbufsz)
+    metrics := alloc(64)
+    rendered := 0
+    missing := 0
+
+    for pos < n {
+        pos = skip_ws(content, pos)
+        if pos >= n { break }
+        c := byte_at(content, pos)
+        if c == 37 {  // comment
+            for pos < n && byte_at(content, pos) != 10 { pos = pos + 1 }
+        } else if c == 47 {  // name
+            e := skip_name(content, pos)
+            ok = append(ok, 1)
+            of = append(of, 0.0)
+            os_ = append(os_, pos + 1)
+            oe = append(oe, e)
+            pos = e
+        } else if c == 60 && byte_at(content, pos + 1) != 60 {  // hex string
+            e := pos + 1
+            for e < n && byte_at(content, e) != 62 { e = e + 1 }
+            ok = append(ok, 2)
+            of = append(of, 0.0)
+            os_ = append(os_, pos + 1)
+            oe = append(oe, e)
+            pos = e + 1
+        } else if c == 40 {  // literal string
+            e := skip_value(content, pos)
+            ok = append(ok, 3)
+            of = append(of, 0.0)
+            os_ = append(os_, pos + 1)
+            oe = append(oe, e - 1)
+            pos = e
+        } else if c == 91 || c == 93 {  // array brackets: treat as atoms we skip over (TJ unsupported)
+            e := skip_value(content, pos)
+            pos = e
+            if len(skipped) < 200 { skipped = skipped + "array " }
+        } else if (c >= 48 && c <= 57) || c == 45 || c == 43 || c == 46 {  // number
+            e := pos
+            for e < n && !is_ws(byte_at(content, e)) && !is_delim(byte_at(content, e)) { e = e + 1 }
+            ok = append(ok, 0)
+            of = append(of, parse_float(slice_str(content, pos, e)))
+            os_ = append(os_, pos)
+            oe = append(oe, e)
+            pos = e
+        } else {  // operator
+            e := pos
+            for e < n && !is_ws(byte_at(content, e)) && !is_delim(byte_at(content, e)) { e = e + 1 }
+            op := slice_str(content, pos, e)
+            pos = e
+            nargs := len(ok)
+            if op == "BT" {
+                tlm_x = 0.0
+                tlm_y = 0.0
+                tm_x = 0.0
+                tm_y = 0.0
+            } else if op == "ET" {
+                // nothing
+            } else if op == "Tf" && nargs >= 2 {
+                size := of[nargs - 1]
+                nm := slice_str(content, os_[nargs - 2], oe[nargs - 2])
+                fi := 0
+                cur_font = -1
+                for fi < len(fonts) {
+                    if fonts[fi].name == nm { cur_font = fi }
+                    fi = fi + 1
+                }
+                font_size = size
+            } else if op == "Td" && nargs >= 2 {
+                tlm_x = tlm_x + of[nargs - 2]
+                tlm_y = tlm_y + of[nargs - 1]
+                tm_x = tlm_x
+                tm_y = tlm_y
+            } else if op == "TD" && nargs >= 2 {
+                tlm_x = tlm_x + of[nargs - 2]
+                tlm_y = tlm_y + of[nargs - 1]
+                tm_x = tlm_x
+                tm_y = tlm_y
+            } else if op == "Tm" && nargs >= 6 {
+                tm_x = of[nargs - 2]
+                tm_y = of[nargs - 1]
+                tlm_x = tm_x
+                tlm_y = tm_y
+            } else if op == "rg" && nargs >= 3 {
+                fr = int(of[nargs - 3] * 255.0)
+                fg = int(of[nargs - 2] * 255.0)
+                fb = int(of[nargs - 1] * 255.0)
+            } else if op == "g" && nargs >= 1 {
+                fr = int(of[nargs - 1] * 255.0)
+                fg = fr
+                fb = fr
+            } else if op == "Tj" && nargs >= 1 {
+                // render the string byte by byte
+                if cur_font >= 0 && fonts[cur_font].face >= 0 {
+                    ss := os_[nargs - 1]
+                    se := oe[nargs - 1]
+                    ishex := ok[nargs - 1] == 2
+                    // iterate bytes: hex pairs or raw bytes
+                    hp := ss
+                    lb := ss
+                    for (ishex && hp < se) || (!ishex && lb < se) {
+                        code := 0
+                        if ishex {
+                            hi := hexval(byte_at(content, hp))
+                            lo := hexval(byte_at(content, hp + 1))
+                            code = hi * 16 + lo
+                            hp = hp + 2
+                        } else {
+                            code = byte_at(content, lb)
+                            lb = lb + 1
+                        }
+                        size64 := int(font_size * scale * 64.0)
+                        okr := ms_raster(fonts[cur_font].face, code, size64, glyphbuf, metrics)
+                        if okr == 1 {
+                            gw := peek_i64(metrics, 0)
+                            gh := peek_i64(metrics, 8)
+                            gl := peek_i64(metrics, 16)
+                            gt := peek_i64(metrics, 24)
+                            px := int(tm_x * scale) + gl
+                            py := int((ph - tm_y) * scale) - gt
+                            if gw * gh <= glyphbufsz {
+                                blit(target, tw, th, glyphbuf, gw, gh, px, py, fr, fg, fb)
+                                rendered = rendered + 1
+                            }
+                        } else {
+                            missing = missing + 1
+                        }
+                        // advance: widths[code - first]/1000 * size (user units)
+                        wi := code - fonts[cur_font].first
+                        adv := 0.0
+                        if wi >= 0 && wi < len(fonts[cur_font].widths) {
+                            adv = float(fonts[cur_font].widths[wi]) / 1000.0 * font_size
+                        }
+                        tm_x = tm_x + adv
+                    }
+                }
+            } else {
+                if len(skipped) < 200 { skipped = skipped + op + " " }
+            }
+            ok = []int{}
+            of = []float{}
+            os_ = []int{}
+            oe = []int{}
+        }
+    }
+
+    println("glyphs rendered=" + str(rendered) + " missing=" + str(missing) + " skipped-ops: " + skipped)
+
+    // write PPM (P6)
+    hdr := bytes("P6\n" + str(tw) + " " + str(th) + "\n255\n")
+    write_file_bytes(out, hdr)
+    // append pixel rows: write_file_at for the body in one slice copy
+    body := alloc(tw * th * 3)
+    i = 0
+    for i < tw * th {
+        poke_u8(body, i * 3, peek_u8(target, i * 4))
+        poke_u8(body, i * 3 + 1, peek_u8(target, i * 4 + 1))
+        poke_u8(body, i * 3 + 2, peek_u8(target, i * 4 + 2))
+        i = i + 1
+    }
+    bbytes := ptr_bytes(body, tw * th * 3)
+    write_file_at(out, len(hdr), bbytes)
+    println("wrote " + out + " " + str(tw) + "x" + str(th))
+}
