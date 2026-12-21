@@ -1,44 +1,80 @@
 // sig.src — the user's signature: capture geometry, persistence, and the two
 // representations of it (RGBA raster for preview, PDF vector for stamping).
 //
-// A signature is a list of strokes; a stroke is a flat list of x,y pairs in
-// pad space (PAD_W x PAD_H logical units). Drawn once, reused across documents
-// — the file in the data dir is the user's signature, not a cache.
+// mdk frames run inside an arena: slice/string memory is reclaimed at frame
+// end, so NOTHING may live in MFL globals across frames. The strokes are
+// therefore kept serialized in the host state store (key "sig:data"), one
+// stroke per line, points as "x,y x,y" in pad units — the same format as the
+// file on disk, so load/save are trivial copies.
 
 var PAD_W = 600.0
 var PAD_H = 200.0
 
-// strokes live in parallel arrays (MFL has no nested-list serialization need:
-// sx/sy hold every point, sstart/slen delimit strokes)
-var sx = []float{}
-var sy = []float{}
-var sstart = []int{}
-var slen = []int{}
+func sig_data() { return state_str("sig:data", "") }
+func sig_set(d) { set_str("sig:data", d) }
 
-func sig_reset() {
-    sx = []float{}  sy = []float{}  sstart = []int{}  slen = []int{}
-}
+func sig_reset() { sig_set("") }
 
 func sig_begin_stroke() {
-    sstart = append(sstart, len(sx))
-    slen = append(slen, 0)
+    d := sig_data()
+    if d != "" && has_suffix(d, "\n") == false { d = d + "\n" }
+    sig_set(d)
 }
 
 func sig_point(x, y) {
-    if len(slen) == 0 { sig_begin_stroke() }
-    sx = append(sx, x)
-    sy = append(sy, y)
-    slen[len(slen) - 1] = slen[len(slen) - 1] + 1
+    d := sig_data()
+    if d != "" && has_suffix(d, "\n") == false && has_suffix(d, " ") == false { d = d + " " }
+    sig_set(d + str(int(x * 10.0) / 10) + "," + str(int(y * 10.0) / 10))
+}
+
+func sig_end_stroke() { sig_set(sig_data() + "\n") }
+
+// parsed views of the strokes, built on demand inside one frame
+func sig_strokes() {
+    out := []string{}
+    lines := split(sig_data(), "\n")
+    i := 0
+    while i < len(lines) {
+        if trim(lines[i]) != "" { out = append(out, trim(lines[i])) }
+        i = i + 1
+    }
+    return out
 }
 
 func sig_empty() {
     total := 0
+    lines := sig_strokes()
     i := 0
-    while i < len(slen) { total = total + slen[i]  i = i + 1 }
+    while i < len(lines) { total = total + len(split(lines[i], " "))  i = i + 1 }
     return total < 2
 }
 
-// ---- persistence: one stroke per line, "x,y x,y ..." in pad units ----
+func sig_bounds() (x0, y0, x1, y1) {
+    x0 = 1.0e9  y0 = 1.0e9  x1 = 0.0 - 1.0e9  y1 = 0.0 - 1.0e9
+    lines := sig_strokes()
+    i := 0
+    while i < len(lines) {
+        pts := split(lines[i], " ")
+        j := 0
+        while j < len(pts) {
+            kv := split(pts[j], ",")
+            if len(kv) == 2 {
+                px := parse_float(kv[0])
+                py := parse_float(kv[1])
+                if px < x0 { x0 = px }
+                if py < y0 { y0 = py }
+                if px > x1 { x1 = px }
+                if py > y1 { y1 = py }
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    if x1 < x0 { x0 = 0.0  y0 = 0.0  x1 = PAD_W  y1 = PAD_H }
+    return x0, y0, x1, y1
+}
+
+// ---- persistence ----
 func data_dir_sign() {
     base := env("XDG_DATA_HOME")
     if base == "" { base = env("HOME") + "/.local/share" }
@@ -59,71 +95,23 @@ func make_dirs_sign(path) {
 func sig_file() { return data_dir_sign() + "/signature.txt" }
 
 func sig_save() {
-    out := ""
-    i := 0
-    while i < len(sstart) {
-        j := 0
-        line := ""
-        while j < slen[i] {
-            if j > 0 { line = line + " " }
-            line = line + str(sx[sstart[i] + j]) + "," + str(sy[sstart[i] + j])
-            j = j + 1
-        }
-        out = out + line + "\n"
-        i = i + 1
-    }
     make_dirs_sign(data_dir_sign())
-    x := write_file(sig_file(), out)
+    x := write_file(sig_file(), sig_data())
 }
 
 func sig_load() {
-    sig_reset()
-    body := read_file(sig_file())
-    lines := split(body, "\n")
-    i := 0
-    while i < len(lines) {
-        if lines[i] != "" {
-            pts := split(lines[i], " ")
-            sig_begin_stroke()
-            j := 0
-            while j < len(pts) {
-                kv := split(pts[j], ",")
-                if len(kv) == 2 {
-                    sig_point(parse_float(kv[0]), parse_float(kv[1]))
-                }
-                j = j + 1
-            }
-        }
-        i = i + 1
-    }
+    sig_set(read_file(sig_file()))
 }
 
 func sig_exists() { return file_size(sig_file()) > 4 }
 
-// thin strokes shorter than a dot still draw something
-func sig_bounds() (x0, y0, x1, y1) {
-    x0 = 1.0e9  y0 = 1.0e9  x1 = 0.0 - 1.0e9  y1 = 0.0 - 1.0e9
-    i := 0
-    while i < len(sx) {
-        if sx[i] < x0 { x0 = sx[i] }
-        if sy[i] < y0 { y0 = sy[i] }
-        if sx[i] > x1 { x1 = sx[i] }
-        if sy[i] > y1 { y1 = sy[i] }
-        i = i + 1
-    }
-    if x1 < x0 { x0 = 0.0  y0 = 0.0  x1 = PAD_W  y1 = PAD_H }
-    return x0, y0, x1, y1
-}
-
 // ---- PDF appearance: vector strokes inside BBox [0 0 w h] (y-up!) ----
-// Pad space is y-down (screen capture); the form xobject is y-up, so flip.
 func appearance_from_strokes(w, h) {
     bx0, by0, bx1, by1 := sig_bounds()
     bw := bx1 - bx0
     bh := by1 - by0
     if bw < 1.0 { bw = 1.0 }
     if bh < 1.0 { bh = 1.0 }
-    // uniform scale, centered, small margin
     scx := (w - 8.0) / bw
     scy := (h - 8.0) / bh
     sc := scx
@@ -131,22 +119,29 @@ func appearance_from_strokes(w, h) {
     ox := (w - bw * sc) / 2.0
     oy := (h - bh * sc) / 2.0
     s := "q 0.12 0.12 0.55 RG 1.8 w 1 J 1 j\n"
+    lines := sig_strokes()
     i := 0
-    while i < len(sstart) {
+    while i < len(lines) {
+        pts := split(lines[i], " ")
         j := 0
-        while j < slen[i] {
-            px := ox + (sx[sstart[i] + j] - bx0) * sc
-            py := h - (oy + (sy[sstart[i] + j] - by0) * sc)
-            if j == 0 { s = s + str(px) + " " + str(py) + " m\n" } else {
-                s = s + str(px) + " " + str(py) + " l\n"
+        while j < len(pts) {
+            kv := split(pts[j], ",")
+            if len(kv) == 2 {
+                px := ox + (parse_float(kv[0]) - bx0) * sc
+                py := h - (oy + (parse_float(kv[1]) - by0) * sc)
+                if j == 0 { s = s + str(px) + " " + str(py) + " m\n" } else {
+                    s = s + str(px) + " " + str(py) + " l\n"
+                }
             }
             j = j + 1
         }
-        if slen[i] == 1 {
-            // a dot: tiny line so the stroke is visible
-            px := ox + (sx[sstart[i]] - bx0) * sc
-            py := h - (oy + (sy[sstart[i]] - by0) * sc)
-            s = s + str(px + 0.3) + " " + str(py) + " l\n"
+        if len(pts) == 1 {
+            kv := split(pts[0], ",")
+            if len(kv) == 2 {
+                px := ox + (parse_float(kv[0]) - bx0) * sc
+                py := h - (oy + (parse_float(kv[1]) - by0) * sc)
+                s = s + str(px + 0.3) + " " + str(py) + " l\n"
+            }
         }
         s = s + "S\n"
         i = i + 1
@@ -157,7 +152,6 @@ func appearance_from_strokes(w, h) {
 // typed name in base-14 Helvetica-Oblique, sized to fit the bbox
 func appearance_from_text(name, w, h) {
     size := h * 0.62
-    // crude width estimate: oblique caps ~0.6em per char
     est := len(name) * int(size * 0.6)
     if float(est) > w - 6.0 && len(name) > 0 {
         size = (w - 6.0) / (float(len(name)) * 0.6)
@@ -169,9 +163,7 @@ func appearance_from_text(name, w, h) {
     return "q 0.12 0.12 0.55 rg\nBT /MSigF " + str(size) + " Tf " + str(tx) + " " + str(ty) + " Td (" + pdf_escape(name) + ") Tj ET\nQ\n"
 }
 
-// ---- raster preview: strokes into an RGBA buffer for mdk_image ----
-// Software line rasterizer (thick quadratic-ish joins are overkill; round
-// enough at pad scale). Buffer must be w*h*4 bytes, zeroed by caller.
+// ---- raster preview ----
 func raster_dot(buf, w, h, cx, cy, rad) {
     yy := int(cy - rad)
     while float(yy) <= cy + rad {
@@ -205,7 +197,40 @@ func raster_seg(buf, w, h, x0, y0, x1, y1, rad) {
     }
 }
 
-// raster the current strokes into buf (w x h pixels, y-down screen space)
+func raster_list(buf, w, h, lines, tx, ty, sc, rad) {
+    i := 0
+    while i < len(lines) {
+        pts := split(lines[i], " ")
+        j := 0
+        prevx := 0.0
+        prevy := 0.0
+        has_prev := 0
+        while j < len(pts) {
+            kv := split(pts[j], ",")
+            if len(kv) == 2 {
+                px := tx + parse_float(kv[0]) * sc
+                py := ty + parse_float(kv[1]) * sc
+                if has_prev == 1 {
+                    raster_seg(buf, w, h, prevx, prevy, px, py, rad)
+                } else {
+                    raster_dot(buf, w, h, px, py, rad)
+                }
+                prevx = px
+                prevy = py
+                has_prev = 1
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+}
+
+// pad preview: raw pad units 1:1 — what you draw is what you see
+func raster_strokes_raw(buf, w, h) {
+    raster_list(buf, w, h, sig_strokes(), 0.0, 0.0, 1.0, 1.6)
+}
+
+// overlay/stamp preview: normalized into the target rect
 func raster_strokes(buf, w, h) {
     bx0, by0, bx1, by1 := sig_bounds()
     bw := bx1 - bx0
@@ -216,26 +241,9 @@ func raster_strokes(buf, w, h) {
     scy := (float(h) - 8.0) / bh
     sc := scx
     if scy < sc { sc = scy }
-    ox := (float(w) - bw * sc) / 2.0
-    oy := (float(h) - bh * sc) / 2.0
+    ox := (float(w) - bw * sc) / 2.0 - bx0 * sc
+    oy := (float(h) - bh * sc) / 2.0 - by0 * sc
     rad := sc * 1.1
     if rad < 1.2 { rad = 1.2 }
-    i := 0
-    while i < len(sstart) {
-        j := 1
-        if slen[i] == 1 {
-            px := ox + (sx[sstart[i]] - bx0) * sc
-            py := oy + (sy[sstart[i]] - by0) * sc
-            raster_dot(buf, w, h, px, py, rad)
-        }
-        while j < slen[i] {
-            ax := ox + (sx[sstart[i] + j - 1] - bx0) * sc
-            ay := oy + (sy[sstart[i] + j - 1] - by0) * sc
-            bxx := ox + (sx[sstart[i] + j] - bx0) * sc
-            byy := oy + (sy[sstart[i] + j] - by0) * sc
-            raster_seg(buf, w, h, ax, ay, bxx, byy, rad)
-            j = j + 1
-        }
-        i = i + 1
-    }
+    raster_list(buf, w, h, sig_strokes(), ox, oy, sc, rad)
 }

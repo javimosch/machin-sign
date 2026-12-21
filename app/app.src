@@ -606,12 +606,19 @@ func pad_open() {
     set_str("padkey", "")
 }
 
-// capture + preview happen in window coords inside a fixed rect
+// capture + preview happen inside the reserved col's laid-out rect
 func pad_rect() (px, py, pw, ph) {
+    i := state_int("padcol", 0)
+    px = 212.0
+    py = 270.0
     pw = 600.0
     ph = 200.0
-    px = (mdk_win_w() - pw) / 2.0
-    py = mdk_win_h() / 2.0 - 130.0
+    if i < g_prevn && prev_w(i) > 100.0 {
+        px = prev_x(i)
+        py = prev_y(i)
+        pw = prev_w(i)
+        ph = prev_h(i)
+    }
     return px, py, pw, ph
 }
 
@@ -640,12 +647,29 @@ func pad_view() {
             end()
             if clicked(tt) { set_str("padtab", "type") }
         end()
-        // the canvas is immediate-mode: reserve layout space, then draw over it
-        col()
-        width(600.0)
-        height(200.0)
-        x := 0
-        end()
+        if state_str("padtab", "draw") == "draw" {
+            // tree-native image: white RGBA buffer, strokes rasterized in
+            ci := img(2, 600.0, 200.0)
+            border(1.0, C_BORDER)
+            set_int("padcol", ci)
+        } else {
+            tc := col()
+            width(600.0)
+            height(200.0)
+            bg(0xFFFFFFFF)
+            radius(8.0)
+            border(1.0, C_BORDER)
+            center()
+                nm := state_str("typenm", "")
+                if nm != "" {
+                    text(nm, 34.0)
+                    fg(INK)
+                } else {
+                    text("type your name below", 14.0)
+                    fg(0x9A9AA8FF)
+                }
+            end()
+        }
         row()
         gap(8.0)
             if tool("Clear") { sig_reset()  set_str("padkey", "") }
@@ -661,18 +685,16 @@ func pad_view() {
             if clicked(ok) { pad_accept() }
         end()
     end()
+    end()
 
     if state_str("padtab", "draw") == "draw" {
         pad_draw_canvas()
-    } else {
-        pad_type_canvas()
     }
 }
 
 func pad_draw_canvas() {
+    // the painting is the tree img element; here is only stroke capture
     px, py, pw, ph := pad_rect()
-    // white canvas
-    mdk_rect(px, py, pw, ph, PAPER, 8.0, 1.0, C_BORDER)
     mx := mdk_mouse_x()
     my := mdk_mouse_y()
     inside := mx >= px && mx < px + pw && my >= py && my < py + ph
@@ -683,41 +705,27 @@ func pad_draw_canvas() {
             sig_begin_stroke()
             set_int("inking", 1)
         }
-        // capture in pad units (the canvas IS PAD_W x PAD_H)
         sig_point(mx - px, my - py)
-        set_str("padkey", "")
     }
     if mdk_mouse_down() == 0 && state_int("inking", 0) == 1 {
         set_int("inking", 0)
     }
 
-    // preview: rasterize into the pad image slot
+    // reupload the pad image when the strokes changed
     w := int(pw)
     h := int(ph)
-    key := str(len(sx)) + "|" + str(w)
-    if state_str("padkey", "") != key {
+    key := str(len(sig_data())) + "|" + str(w)
+    if state_str("padkey", "") != key && w > 8 {
         buf := alloc(w * h * 4 + 4)
         i := 0
-        while i < w * h * 4 { poke_u8(buf, i, 0)  i = i + 1 }
-        if sig_empty() == false { raster_strokes(buf, w, h) }
+        while i < w * h * 4 {
+            poke_u8(buf, i, 255)
+            i = i + 1
+        }
+        if sig_empty() == false { raster_strokes_raw(buf, w, h) }
         mdk_image_upload(2, w, h, buf)
         free(buf)
         set_str("padkey", key)
-    }
-    mdk_image(2, px, py, pw, ph, 0xFFFFFFFF)
-    if sig_empty() {
-        mdk_text(mdk_str("sign here"), 15.0, px + pw / 2.0 - 34.0, py + ph / 2.0 - 8.0, 0x9A9AA866, 0, 0.0)
-    }
-}
-
-func pad_type_canvas() {
-    px, py, pw, ph := pad_rect()
-    mdk_rect(px, py, pw, ph, PAPER, 8.0, 1.0, C_BORDER)
-    nm := state_str("typenm", "")
-    if nm != "" {
-        mdk_text(mdk_str(nm), 34.0, px + 24.0, py + ph / 2.0 - 20.0, INK, 0, 0.0)
-    } else {
-        mdk_text(mdk_str("type your name below"), 14.0, px + 24.0, py + ph / 2.0 - 8.0, 0x9A9AA866, 0, 0.0)
     }
 }
 
@@ -838,6 +846,7 @@ func picker_view() {
             if tool("Cancel") { close_modal() }
         end()
     end()
+    end()
     if into != "" { set_str("pick:dir", into)  set_int("pick:scroll", 0) }
     if chosen != "" {
         close_modal()
@@ -955,6 +964,7 @@ func saved_view() {
             if clicked(ok) { close_modal() }
         end()
     end()
+    end()
 }
 
 func error_view() {
@@ -972,6 +982,7 @@ func error_view() {
             end()
             if clicked(ok) { close_modal() }
         end()
+    end()
     end()
 }
 
