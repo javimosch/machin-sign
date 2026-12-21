@@ -509,7 +509,7 @@ func doc_view() {
         // drag: press inside the rect, follow the mouse until release
         in_rect := mx >= sx0w && mx < sx0w + swpx && my >= sy0w && my < sy0w + shpx
         if in_rect { mdk_cursor(2) }
-        if in_rect && mdk_mouse_down() != 0 {
+        if in_rect && mdk_mouse_down() != 0 && state_int("dragging", 0) == 0 {
             set_int("dragging", 1)
             set_f("dragdx", mx - sx0w)
             set_f("dragdy", my - sy0w)
@@ -538,7 +538,7 @@ func doc_view() {
             mdk_rect(sx0w, sy0w + shpx / 2.0 - 9.0, swpx, 18.0, 0x00000000, 0.0, 0.0, 0)
             nm := state_str("signame", "")
             if nm != "" {
-                mdk_text(mdk_str(nm), 16.0, sx0w + 8.0, sy0w + shpx / 2.0 - 8.0, 0x18188CFF, 0, 0.0)
+                mdk_text(mdk_str(nm), sx0w + 8.0, sy0w + shpx / 2.0 - 8.0, 16.0, 0x18188CFF, 0, 0.0)
             }
         }
         // selection frame
