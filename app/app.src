@@ -967,7 +967,9 @@ func verify_view() {
                 divider()
                 text("Signed: " + when + " (unix)   page " + page + "   form: " + form, 12.0)
                 if signer != "" { text("Signer: " + signer, 12.0) }
-                text("Original fingerprint (sha256): " + ohash, 11.0)
+                text("Original fingerprint (sha256):", 11.0)
+                fg(C_MUTED)
+                text(ohash, 11.0)
                 fg(C_MUTED)
             end()
             x := 0
