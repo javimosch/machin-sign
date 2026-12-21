@@ -21,6 +21,12 @@ var PAPER = 0xFFFFFFFF
 func modal(name) { set_str("modal", name)  blur()  animate() }
 func close_modal() { set_str("modal", "")  blur()  animate() }
 
+var g_spots = ""
+var g_testing = 0
+func spot(name, i) {
+    if g_testing == 1 && i < g_prevn && prev_w(i) > 0.0 { g_spots = g_spots + "at " + str(int(prev_x(i) + prev_w(i) / 2.0)) + " " + str(int(prev_y(i) + prev_h(i) / 2.0)) + " " + name + "\n" }
+}
+
 func my_pid() { return str(getpid()) }
 
 func argument() {
@@ -72,6 +78,7 @@ func stem(p) {
 
 func tool(name) {
     i := row()
+    spot("tool " + name, i)
     padxy(9.0, 6.0)
     radius(7.0)
     border(1.0, C_BORDER)
@@ -426,6 +433,7 @@ func doc_view() {
         }
         if tool("Signature…") { modal("pad") }
         bs := row()
+        spot("save", bs)
         padxy(12.0, 7.0)
         radius(7.0)
         bg(C_ACCENT)
@@ -640,6 +648,7 @@ func pad_view() {
             end()
             if clicked(dt) { set_str("padtab", "draw") }
             tt := row()
+            spot("pad tab type", tt)
             padxy(10.0, 6.0)
             radius(7.0)
             if state_str("padtab", "draw") == "type" { bg(C_ACCENT) } else { bg(C_BG)  border(1.0, C_BORDER) }
@@ -676,6 +685,7 @@ func pad_view() {
             spacer()
             if tool("Cancel") { close_modal()  set_int("padinit", 0) }
             ok := row()
+            spot("pad accept", ok)
             padxy(12.0, 7.0)
             radius(7.0)
             bg(C_ACCENT)
@@ -991,6 +1001,7 @@ func error_view() {
 func first_run() {
     if state_int("booted", 0) == 1 { return }
     set_int("booted", 1)
+    if env("SIGN_SPOTS") != "" { g_testing = 1 }
     // restore a reusable signature
     if sig_exists() {
         sig_load()
@@ -1016,14 +1027,21 @@ func view() {
         // the type tab needs a text field inside the tree: draw the card, then input
         pad_view()
         if state_str("padtab", "draw") == "type" {
-            col()
+            ic := col()
             width(420.0)
+            align(A_STRETCH)
             at((mdk_win_w() - 420.0) / 2.0, mdk_win_h() / 2.0 + 90.0)
-                text_field("typenm", "Your name")
+                tf := text_field("typenm", "Your name")
             end()
         }
     } else {
     if m == "picker" { picker_view() } else {
     if m == "saved" { saved_view() } else {
     if m == "error" { error_view() } } } }
+    if g_testing == 1 {
+        set_int("frameno", state_int("frameno", 0) + 1)
+        line := "f" + str(state_int("frameno", 0)) + " focus [" + mdk_get_str("_focus", "") + "] typenm [" + state_str("typenm", "") + "] mx " + str(int(mdk_mouse_x())) + " " + str(int(mdk_mouse_y())) + " px " + str(int(mdk_press_x())) + " " + str(int(mdk_press_y())) + " rel " + str(mdk_mouse_released()) + " down " + str(mdk_mouse_down()) + " armed " + str(state_int("armed", 0)) + " placed " + str(state_int("placed", 0)) + " form " + state_str("sigform", "-") + " modal " + state_str("modal", "-") + "\n"
+        set_str("focuslog", state_str("focuslog", "") + line)  x := write_file("/tmp/sign-focus.txt", state_str("focuslog", ""))
+        x2 := write_file("/tmp/sign-spots.txt", g_spots)  g_spots = ""
+    }
 }
