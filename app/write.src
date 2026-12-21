@@ -1,0 +1,163 @@
+// write.src — incremental-update PDF signing, annotation model.
+//
+// A signature is a Stamp annotation whose appearance is a self-contained Form
+// XObject: own /Resources, no merging into the page's resource dicts, no
+// interference with the page content stream. The page object is rewritten
+// only to extend (or add) its /Annots array — additive, like real signers.
+// Parser primitives (skip_ws, dict_get, parse_xrefs, find_page, …) are shared
+// with the renderer in render.src.
+
+func zpad(n, width) {
+    s := str(n)
+    for len(s) < width { s = "0" + s }
+    return s
+}
+
+// pdf escaping for literal strings in content streams
+func pdf_escape(s) {
+    s = replace(s, "\\", "\\\\")
+    s = replace(s, "(", "\\(")
+    s = replace(s, ")", "\\)")
+    return s
+}
+
+// total pages, from the /Pages root /Count
+func count_pages(b, x) {
+    cse := obj_span(b, xref_lookup(x, x.root))
+    span := dict_get(b, cse[0], "Pages")
+    if span[0] < 0 { return 0 }
+    pages_root := as_ref(b, span[0], span[1])
+    pse := obj_span(b, xref_lookup(x, pages_root))
+    cspan := dict_get(b, pse[0], "Count")
+    if cspan[0] < 0 { return 0 }
+    return int_at(b, cspan[0])
+}
+
+// compressed/object-stream PDFs are out of corpus — detect for honest errors
+func pdf_is_compressed(b) {
+    return bytes_index(b, bytes("/ObjStm"), 0) >= 0 || bytes_index(b, bytes("/XRef"), 0) >= 0 && bytes_index(b, bytes("xref"), 0) < 0
+}
+
+// sign_pdf — append one signature annotation to page page_index (0-based).
+//   appearance: content stream drawing inside BBox [0 0 w h], PDF coords
+//   rx ry rw rh: annotation Rect in PDF user units (bottom-left origin)
+//   typed: when true the appearance references /MSigF, a base-14 font object
+// Returns "" or an error message. Never overwrites input_path.
+func sign_pdf(input_path, output_path, page_index, appearance, rx, ry, rw, rh, typed) {
+    orig := read_file_bytes(input_path)
+    if len(orig) < 100 { return "cannot read " + input_path }
+    if bytes_index(orig, bytes("%PDF"), 0) != 0 { return "not a PDF file" }
+    if bytes_index(orig, bytes("/ObjStm"), 0) >= 0 || pdf_xref_is_stream(orig) {
+        return "this PDF uses compressed object streams, which this version cannot sign — export or print it to PDF again and retry"
+    }
+    x := parse_xrefs(orig)
+    if x.root < 0 { return "no document catalog found — unsupported PDF structure" }
+    cse := obj_span(orig, xref_lookup(x, x.root))
+    span := dict_get(orig, cse[0], "Pages")
+    if span[0] < 0 { return "catalog has no /Pages" }
+    pages_root := as_ref(orig, span[0], span[1])
+    page_obj := find_page(orig, x, pages_root, page_index, 0)
+    if page_obj < 0 { return "page not found" }
+
+    n0 := x.size
+    form_num := n0
+    font_num := n0 + 1
+    annot_num := n0 + 1
+    if typed { annot_num = n0 + 2 }
+
+    chunks := []bytes{}
+    nums_new := []int{}
+    offs_new := []int{}
+    cursor := len(orig)
+
+    // the appearance form xobject — self-contained resources
+    res := "<<>>"
+    if typed {
+        res = "<</Font<</MSigF " + str(font_num) + " 0 R>>>>"
+    }
+    bbox := "0 0 " + str(rw) + " " + str(rh)
+    form := str(form_num) + " 0 obj\n<</Type/XObject/Subtype/Form/BBox[" + bbox + "]/Resources " + res + "/Length " + str(len(bytes(appearance)) + 1) + ">>\nstream\n" + appearance + "\nendstream\nendobj\n"
+    nums_new = append(nums_new, form_num)
+    offs_new = append(offs_new, cursor)
+    chunks = append(chunks, bytes(form))
+    cursor = cursor + len(bytes(form))
+
+    if typed {
+        fo := str(font_num) + " 0 obj\n<</Type/Font/Subtype/Type1/BaseFont/Helvetica-Oblique/Encoding/WinAnsiEncoding>>\nendobj\n"
+        nums_new = append(nums_new, font_num)
+        offs_new = append(offs_new, cursor)
+        chunks = append(chunks, bytes(fo))
+        cursor = cursor + len(bytes(fo))
+    }
+
+    // the stamp annotation — /F 4: prints like the page itself
+    rect := str(rx) + " " + str(ry) + " " + str(rx + rw) + " " + str(ry + rh)
+    annot := str(annot_num) + " 0 obj\n<</Type/Annot/Subtype/Stamp/Rect[" + rect + "]/F 4/AP<</N " + str(form_num) + " 0 R>>>>\nendobj\n"
+    nums_new = append(nums_new, annot_num)
+    offs_new = append(offs_new, cursor)
+    chunks = append(chunks, bytes(annot))
+    cursor = cursor + len(bytes(annot))
+
+    // rewrite the page object: extend or add /Annots
+    pse := obj_span(orig, xref_lookup(x, page_obj))
+    aspan := dict_get(orig, pse[0], "Annots")
+    newref := str(annot_num) + " 0 R"
+    pstr := ""
+    if aspan[0] < 0 {
+        // inject right after the opening << — which may not be the first
+        // bytes of the object content (leading whitespace is common)
+        dict_at := skip_ws(orig, pse[0])
+        inject := " /Annots [" + newref + "]"
+        pstr = slice_str(orig, pse[0], dict_at + 2) + inject + slice_str(orig, dict_at + 2, pse[1])
+    } else {
+        vstart := skip_ws(orig, aspan[0])
+        if byte_at(orig, vstart) == 91 {
+            insert_at := aspan[1] - 1
+            pstr = slice_str(orig, pse[0], insert_at) + " " + newref + " " + slice_str(orig, insert_at, pse[1])
+        } else {
+            oldref := slice_str(orig, aspan[0], aspan[1])
+            pstr = slice_str(orig, pse[0], aspan[0]) + "[" + oldref + " " + newref + "]" + slice_str(orig, aspan[1], pse[1])
+        }
+    }
+    o2 := str(page_obj) + " 0 obj" + pstr + "endobj\n"
+    nums_new = append(nums_new, page_obj)
+    offs_new = append(offs_new, cursor)
+    chunks = append(chunks, bytes(o2))
+    cursor = cursor + len(bytes(o2))
+
+    // xref subsection entries must be sorted by object number
+    i := 0
+    while i < len(nums_new) {
+        j := i + 1
+        while j < len(nums_new) {
+            if nums_new[j] < nums_new[i] {
+                tn := nums_new[i]  nums_new[i] = nums_new[j]  nums_new[j] = tn
+                to := offs_new[i]  offs_new[i] = offs_new[j]  offs_new[j] = to
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+
+    xoff := cursor
+    xstr := "xref\n"
+    i = 0
+    while i < len(nums_new) {
+        run := 1
+        for i + run < len(nums_new) && nums_new[i + run] == nums_new[i] + run { run = run + 1 }
+        xstr = xstr + str(nums_new[i]) + " " + str(run) + "\n"
+        k := 0
+        while k < run {
+            xstr = xstr + zpad(offs_new[i + k], 10) + " 00000 n \n"
+            k = k + 1
+        }
+        i = i + run
+    }
+    xstr = xstr + "trailer\n<< /Size " + str(x.size + len(nums_new) - 1) + " /Root " + str(x.root) + " 0 R /Prev " + str(x.xref_pos) + " >>\nstartxref\n" + str(xoff) + "\n%%EOF\n"
+    chunks = append(chunks, bytes(xstr))
+
+    out := orig
+    for _, c := range chunks { out = bytes_concat(out, c) }
+    if write_file_bytes(output_path, out) < 0 { return "cannot write " + output_path }
+    return ""
+}

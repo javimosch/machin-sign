@@ -1,0 +1,1018 @@
+// app.src — machin-sign: sign PDFs locally. The window is a canvas app: the
+// page is rendered to an RGBA image (render.src) shown through mdk_image,
+// signature placement is direct mouse work on that image, and everything
+// chrome-like (toolbar, modals, picker) is framework widgets.
+//
+// Screens: home -> doc -> verify, modals: pad (draw/type signature), picker,
+// saved, error. State lives in the framework store; the document itself is
+// never modified in place — signing writes a new file plus an evidence JSON.
+
+extern "c" {
+    header "unistd.h"
+    fn getpid() i32
+}
+
+var VERSION_APP = "0.1.0"
+var INK = 0x18183CFF
+var PAPER = 0xFFFFFFFF
+
+// ---- small helpers ---------------------------------------------------------
+
+func modal(name) { set_str("modal", name)  blur()  animate() }
+func close_modal() { set_str("modal", "")  blur()  animate() }
+
+func my_pid() { return str(getpid()) }
+
+func argument() {
+    raw := read_file_bytes("/proc/self/cmdline")
+    parts := []string{}
+    from := 0
+    i := 0
+    while i < len(raw) {
+        if byte_at(raw, i) == 0 { parts = append(parts, bytes_str(bytes_sub(raw, from, i)))  from = i + 1 }
+        i = i + 1
+    }
+    if len(parts) < 2 { return "" }
+    return parts[len(parts) - 1]
+}
+
+func shell_quote(s) { return "'" + replace(s, "'", "'\\''") + "'" }
+
+func dir_name(p) {
+    i := len(p) - 1
+    while i > 0 {
+        if substr(p, i, i + 1) == "/" { if i == 0 { return "/" }  return substr(p, 0, i) }
+        i = i - 1
+    }
+    return "."
+}
+func base_name(p) {
+    i := len(p) - 1
+    while i >= 0 {
+        if substr(p, i, i + 1) == "/" { return substr(p, i + 1, len(p)) }
+        i = i - 1
+    }
+    return p
+}
+func file_ext(p) {
+    b := base_name(p)
+    i := len(b) - 1
+    while i > 0 {
+        if substr(b, i, i + 1) == "." { return substr(b, i + 1, len(b)) }
+        i = i - 1
+    }
+    return ""
+}
+func stem(p) {
+    b := base_name(p)
+    e := file_ext(p)
+    if len(e) > 0 && len(e) < len(b) { return substr(b, 0, len(b) - len(e) - 1) }
+    return b
+}
+
+func tool(name) {
+    i := row()
+    padxy(9.0, 6.0)
+    radius(7.0)
+    border(1.0, C_BORDER)
+    if hovered(i) { bg(C_SURFACE2)  mdk_cursor(2) } else { bg(C_BG) }
+    text(name, 13.0)
+    end()
+    return clicked(i)
+}
+
+func card_begin(w, title) {
+    col()
+    size(mdk_win_w(), mdk_win_h())
+    bg(0x1C1C2666)
+    center()
+    at(0.0, 0.0)
+    col()
+    width(w)
+    pad(22.0)
+    gap(12.0)
+    radius(12.0)
+    bg(C_BG)
+    border(1.0, C_BORDER)
+    shadow(24.0, 0x00000055)
+    text(title, 18.0)
+    bold()
+}
+
+// ---- evidence + hashing ----------------------------------------------------
+
+// binary-safe sha256 hex of a file, through the shim (machin's sha256 stops
+// at NUL bytes, which PDFs are full of)
+func file_hash(path) {
+    b := read_file_bytes(path)
+    if len(b) == 0 { return "" }
+    return bytes_hash(b)
+}
+
+func bytes_hash(b) {
+    ib := alloc(len(b) + 1)
+    poke_bytes(ib, 0, b)
+    ob := alloc(33)
+    ms_sha256(ib, len(b), ob)
+    hex := "0123456789abcdef"
+    out := ""
+    i := 0
+    while i < 32 {
+        v := peek_u8(ob, i)
+        if v < 0 { v = v + 256 }
+        hi := v / 16
+        lo := v - hi * 16
+        out = out + substr(hex, hi, hi + 1) + substr(hex, lo, lo + 1)
+        i = i + 1
+    }
+    free(ib)
+    free(ob)
+    return out
+}
+
+// the first n bytes of file path hashed — the original-prefix check
+func prefix_hash(path, n) {
+    b := read_file_bytes(path)
+    if len(b) < n { return "" }
+    return bytes_hash(bytes_sub(b, 0, n))
+}
+
+func evidence_path(pdf) {
+    d := dir_name(pdf)
+    if d == "." { d = "" } else { d = d + "/" }
+    return d + stem(pdf) + ".evidence.json"
+}
+
+func write_evidence(input_path, output_path, page, rx, ry, rw, rh, form, signer) {
+    ev := "{\n  \"machin-sign-evidence\": 1,\n  \"version\": " + json(VERSION_APP) + ",\n" +
+        "  \"signed_file\": " + json(base_name(output_path)) + ",\n" +
+        "  \"original_file\": " + json(base_name(input_path)) + ",\n" +
+        "  \"original_bytes\": " + str(file_size(input_path)) + ",\n" +
+        "  \"original_sha256\": " + json(file_hash(input_path)) + ",\n" +
+        "  \"signed_sha256\": " + json(file_hash(output_path)) + ",\n" +
+        "  \"signed_at\": " + str(int(now_ms() / 1000)) + ",\n" +
+        "  \"page\": " + str(page + 1) + ",\n" +
+        "  \"rect\": [" + str(rx) + ", " + str(ry) + ", " + str(rw) + ", " + str(rh) + "],\n" +
+        "  \"form\": " + json(form) + ",\n" +
+        "  \"signer\": " + json(signer) + ",\n" +
+        "  \"kind\": \"simple electronic signature — not a qualified (QES) signature\"\n}\n"
+    x := write_file(evidence_path(output_path), ev)
+}
+
+// tiny JSON field reader for flat objects: "key": value  (string or number)
+func json_field(body, key) {
+    pat := "\"" + key + "\""
+    at_ := index(body, pat)
+    if at_ < 0 { return "" }
+    pos := at_ + len(pat)
+    for pos < len(body) && substr(body, pos, pos + 1) != ":" { pos = pos + 1 }
+    pos = pos + 1
+    for pos < len(body) && (substr(body, pos, pos + 1) == " " || substr(body, pos, pos + 1) == "\n" || substr(body, pos, pos + 1) == "\t") { pos = pos + 1 }
+    if pos >= len(body) { return "" }
+    if substr(body, pos, pos + 1) == "\"" {
+        end := pos + 1
+        for end < len(body) && substr(body, end, end + 1) != "\"" { end = end + 1 }
+        return substr(body, pos + 1, end)
+    }
+    end := pos
+    for end < len(body) && substr(body, end, end + 1) != "," && substr(body, end, end + 1) != "\n" && substr(body, end, end + 1) != "}" { end = end + 1 }
+    return trim(substr(body, pos, end))
+}
+
+// ---- recent files ----------------------------------------------------------
+
+func recent_files() {
+    out := []string{}
+    lines := split(read_file(data_dir_sign() + "/recent.txt"), "\n")
+    i := 0
+    while i < len(lines) && len(out) < 6 {
+        if lines[i] != "" && file_size(lines[i]) >= 0 { out = append(out, lines[i]) }
+        i = i + 1
+    }
+    return out
+}
+func remember(path) {
+    if path == "" { return }
+    out := []string{path}
+    old := recent_files()
+    i := 0
+    while i < len(old) { if old[i] != path { out = append(out, old[i]) }  i = i + 1 }
+    make_dirs_sign(data_dir_sign())
+    x := write_file(data_dir_sign() + "/recent.txt", join(out, "\n") + "\n")
+}
+
+// ---- document lifecycle ----------------------------------------------------
+
+func open_pdf(path) {
+    set_str("path", path)
+    set_int("page", 0)
+    set_int("pages", 0)
+    set_str("screen", "doc")
+    set_int("rendered", 0)
+    set_int("placed", 0)
+    set_int("armed", 0)
+    set_str("err", "")
+    remember(path)
+}
+
+// render the current page if the cache key changed; upload to slot 0
+func ensure_page() {
+    path := state_str("path", "")
+    page := state_int("page", 0)
+    // fit width inside the window below the toolbar
+    avail := mdk_win_w() - 80.0
+    probe := state_f("pw", 0.0)
+    if probe <= 0.0 { probe = 612.0 }
+    scale := avail / probe
+    if scale > 2.5 { scale = 2.5 }
+    key := path + "|" + str(page) + "|" + str(int(scale * 100.0))
+    if state_str("rkey", "") == key && state_int("rendered", 0) == 1 { return }
+    render_pdf_page(path, page + 1, scale)
+    if rd_ok == 1 {
+        mdk_image_upload(0, rd_w, rd_h, rd_ptr)
+        free(rd_ptr)
+        set_f("pw", rd_pw)
+        set_f("ph", rd_ph)
+        set_int("rw", rd_w)
+        set_int("rh", rd_h)
+        set_f("scale", scale)
+        set_str("rkey", key)
+        set_int("rendered", 1)
+        set_str("err", "")
+    } else {
+        set_int("rendered", 0)
+        set_str("err", rd_err)
+    }
+}
+
+func count_doc_pages() {
+    if state_int("pages", 0) > 0 { return }
+    b := read_file_bytes(state_str("path", ""))
+    if len(b) < 100 { return }
+    x := parse_xrefs(b)
+    if x.root < 0 { return }
+    n := count_pages(b, x)
+    if n > 0 { set_int("pages", n) }
+}
+
+// ---- screens ---------------------------------------------------------------
+
+func home_view() {
+    col()
+    size(mdk_win_w(), mdk_win_h())
+    center()
+    gap(14.0)
+        col()
+        width(440.0)
+        pad(28.0)
+        gap(14.0)
+        radius(14.0)
+        bg(C_SURFACE)
+        border(1.0, C_BORDER)
+        center()
+            text("machin-sign", 26.0)
+            bold()
+            text("Sign a PDF on this computer.", 14.0)
+            fg(C_MUTED)
+            text("The file never leaves it — signing is local,", 12.0)
+            fg(C_MUTED)
+            text("and the original is never overwritten.", 12.0)
+            fg(C_MUTED)
+            r := row()
+            padxy(18.0, 10.0)
+            radius(8.0)
+            bg(C_ACCENT)
+            if hovered(r) { bg(C_ACCENT_HI)  mdk_cursor(2) }
+            text("Open a PDF…", 15.0)
+            end()
+            if clicked(r) { picker_open() }
+            if tool("Verify a signed file…") { picker_open_verify() }
+            recents := recent_files()
+            if len(recents) > 0 {
+                text("Recent", 12.0)
+                fg(C_MUTED)
+                i := 0
+                while i < len(recents) {
+                    ri := row()
+                    fillw()
+                    padxy(10.0, 7.0)
+                    radius(6.0)
+                    if hovered(ri) { bg(C_SURFACE2)  mdk_cursor(2) }
+                    text(base_name(recents[i]), 13.0)
+                    end()
+                    if clicked(ri) { open_pdf(recents[i]) }
+                    i = i + 1
+                }
+            }
+        end()
+        x := 0
+    end()
+}
+
+// the page chrome: where the page sits on screen this frame
+func page_origin() (ox, oy) {
+    ox = (mdk_win_w() - float(state_int("rw", 1))) / 2.0
+    oy = 56.0
+    return ox, oy
+}
+
+// window coords -> pdf points; only valid inside the page
+func win_to_pdf(wx, wy) (px, py) {
+    ox, oy := page_origin()
+    scale := state_f("scale", 1.0)
+    px = (wx - ox) / scale
+    py = state_f("ph", 792.0) - (wy - oy) / scale
+    return px, py
+}
+
+func pdf_to_win(px, py) (wx, wy) {
+    ox, oy := page_origin()
+    scale := state_f("scale", 1.0)
+    wx = ox + px * scale
+    wy = oy + (state_f("ph", 792.0) - py) * scale
+    return wx, wy
+}
+
+// signature overlay preview, reuploaded when the signature/placement changes
+func ensure_sig_image() {
+    form := state_str("sigform", "")
+    if form == "" { return }
+    scale := state_f("scale", 1.0)
+    w := int(state_f("sigw", 170.0) * scale)
+    h := int(state_f("sigh", 55.0) * scale)
+    if w < 8 || h < 8 { return }
+    key := form + "|" + str(w) + "x" + str(h) + "|" + state_str("signame", "") + "|" + str(state_int("sigrev", 0))
+    if state_str("sigkey", "") == key { return }
+    buf := alloc(w * h * 4 + 4)
+    // zero it
+    i := 0
+    while i < w * h * 4 { poke_u8(buf, i, 0)  i = i + 1 }
+    if form == "drawn" && sig_empty() == false {
+        raster_strokes(buf, w, h)
+    }
+    mdk_image_upload(1, w, h, buf)
+    free(buf)
+    set_int("sigwpx", w)
+    set_int("sighpx", h)
+    set_str("sigkey", key)
+}
+
+func sig_centered_at(cxp, cyp) {
+    w := state_f("sigw", 170.0)
+    h := state_f("sigh", 55.0)
+    set_f("sigx", cxp - w / 2.0)
+    set_f("sigy", cyp - h / 2.0)
+}
+
+func clamp_sig() {
+    pw := state_f("pw", 612.0)
+    ph := state_f("ph", 792.0)
+    w := state_f("sigw", 170.0)
+    h := state_f("sigh", 55.0)
+    x := state_f("sigx", 0.0)
+    y := state_f("sigy", 0.0)
+    if x < 0.0 { x = 0.0 }
+    if y < 0.0 { y = 0.0 }
+    if x + w > pw { x = pw - w }
+    if y + h > ph { y = ph - h }
+    set_f("sigx", x)
+    set_f("sigy", y)
+}
+
+func doc_view() {
+    path := state_str("path", "")
+    count_doc_pages()
+    ensure_page()
+
+    // toolbar
+    row()
+    fillw()
+    height(48.0)
+    padxy(14.0, 8.0)
+    gap(10.0)
+    align(A_CENTER)
+    bg(C_SURFACE)
+    border(1.0, C_BORDER)
+        if tool("← Close") { set_str("screen", "home") }
+        text(base_name(path), 13.0)
+        fg(C_MUTED)
+        pg := state_int("page", 0)
+        np := state_int("pages", 0)
+        if tool("◀") { if pg > 0 { set_int("page", pg - 1)  set_str("rkey", "") } }
+        label("Page " + str(pg + 1) + " of " + str(np))
+        if tool("▶") { if np == 0 || pg + 1 < np { set_int("page", pg + 1)  set_str("rkey", "") } }
+        spacer()
+        if state_int("placed", 0) == 1 {
+            if tool("Clear placement") {
+                set_int("placed", 0)
+            }
+        }
+        if state_int("armed", 0) == 1 {
+            b := row()
+            padxy(9.0, 6.0)
+            radius(7.0)
+            bg(C_ACCENT)
+            text("Click the page to place — cancel", 13.0)
+            end()
+            if clicked(b) { set_int("armed", 0) }
+        } else {
+            if tool("Place signature") {
+                if state_str("sigform", "") == "" {
+                    modal("pad")
+                } else {
+                    set_int("armed", 1)
+                }
+            }
+        }
+        if tool("Signature…") { modal("pad") }
+        bs := row()
+        padxy(12.0, 7.0)
+        radius(7.0)
+        bg(C_ACCENT)
+        if hovered(bs) { bg(C_ACCENT_HI)  mdk_cursor(2) }
+        text("Save signed copy", 13.0)
+        end()
+        if clicked(bs) { try_save() }
+    end()
+
+    if state_str("err", "") != "" {
+        col()
+        fillw()
+        fillh()
+        center()
+        gap(12.0)
+            text("This PDF can't be displayed", 18.0)
+            bold()
+            c := col()
+            width(520.0)
+            text(state_str("err", ""), 13.0)
+            fg(C_MUTED)
+            x := 0
+            end()
+            text("Nothing was modified.", 12.0)
+            fg(C_MUTED)
+        end()
+        return
+    }
+
+    if state_int("rendered", 0) == 0 {
+        col()
+        fillw()
+        fillh()
+        center()
+        text("Rendering…", 14.0)
+        fg(C_MUTED)
+        end()
+        return
+    }
+
+    // the page itself, immediate-mode
+    ox, oy := page_origin()
+    rw := float(state_int("rw", 1))
+    rh := float(state_int("rh", 1))
+    mdk_rect(ox - 1.0, oy - 1.0, rw + 2.0, rh + 2.0, 0x00000044, 4.0, 0.0, 0)
+    mdk_image(0, ox, oy, rw, rh, 0xFFFFFFFF)
+
+    // placement interaction
+    mx := mdk_mouse_x()
+    my := mdk_mouse_y()
+    on_page := mx >= ox && mx < ox + rw && my >= oy && my < oy + rh
+
+    if state_int("armed", 0) == 1 && on_page {
+        mdk_cursor(2)
+        if mdk_mouse_down() != 0 {
+            pxp, pyp := win_to_pdf(mx, my)
+            sig_centered_at(pxp, pyp)
+            clamp_sig()
+            set_int("placed", 1)
+            set_int("armed", 0)
+            set_int("sigrev", state_int("sigrev", 0) + 1)
+        }
+    }
+
+    if state_int("placed", 0) == 1 {
+        scale := state_f("scale", 1.0)
+        sxw, syw := pdf_to_win(state_f("sigx", 0.0), state_f("sigy", 0.0))
+        // rect top edge: pdf_to_win of the rect's TOP (y+h)
+        sx0w, sy0w := pdf_to_win(state_f("sigx", 0.0), state_f("sigy", 0.0) + state_f("sigh", 55.0))
+        swpx := float(state_int("sigwpx", 100))
+        shpx := float(state_int("sighpx", 30))
+
+        // drag: press inside the rect, follow the mouse until release
+        in_rect := mx >= sx0w && mx < sx0w + swpx && my >= sy0w && my < sy0w + shpx
+        if in_rect { mdk_cursor(2) }
+        if in_rect && mdk_mouse_down() != 0 {
+            set_int("dragging", 1)
+            set_f("dragdx", mx - sx0w)
+            set_f("dragdy", my - sy0w)
+        }
+        if state_int("dragging", 0) == 1 {
+            nx := mx - state_f("dragdx", 0.0)
+            ny := my - state_f("dragdy", 0.0)
+            pxp, pyp := win_to_pdf(nx, ny)
+            set_f("sigx", pxp)
+            // ny is the TOP edge in window coords; convert back: pdf y of top minus height
+            set_f("sigy", pyp - state_f("sigh", 55.0))
+            clamp_sig()
+            if mdk_mouse_down() == 0 {
+                set_int("dragging", 0)
+            }
+        }
+
+        // recompute after possible drag
+        sx0w, sy0w = pdf_to_win(state_f("sigx", 0.0), state_f("sigy", 0.0) + state_f("sigh", 55.0))
+        // signature visual
+        if state_str("sigform", "") == "drawn" {
+            mdk_image(1, sx0w, sy0w, swpx, shpx, 0xFFFFFFFF)
+        } else {
+            // typed preview: tinted box + the name (approximation of Helvetica-Oblique)
+            mdk_rect(sx0w, sy0w, swpx, shpx, 0xFFFFFF00, 2.0, 0.0, 0)
+            mdk_rect(sx0w, sy0w + shpx / 2.0 - 9.0, swpx, 18.0, 0x00000000, 0.0, 0.0, 0)
+            nm := state_str("signame", "")
+            if nm != "" {
+                mdk_text(mdk_str(nm), 16.0, sx0w + 8.0, sy0w + shpx / 2.0 - 8.0, 0x18188CFF, 0, 0.0)
+            }
+        }
+        // selection frame
+        mdk_rect(sx0w - 1.0, sy0w - 1.0, swpx + 2.0, shpx + 2.0, 0x6E56CF22, 3.0, 1.0, C_ACCENT)
+    }
+
+    ensure_sig_image()
+
+    // footer honesty line
+    col()
+    fillw()
+    height(26.0)
+    padxy(14.0, 4.0)
+    at(0.0, mdk_win_h() - 26.0)
+    bg(C_SURFACE)
+        text("Simple electronic signature — not a qualified (QES) signature. The signed copy is a new file; the original is untouched.", 11.0)
+        fg(C_MUTED)
+    end()
+}
+
+func try_save() {
+    if state_int("placed", 0) == 0 {
+        set_str("errmsg", "Place the signature on the page first — “Place signature”, then click where it belongs.")
+        modal("error")
+        return
+    }
+    form := state_str("sigform", "")
+    if form == "" {
+        set_str("errmsg", "No signature yet — draw or type one in “Signature…” first.")
+        modal("error")
+        return
+    }
+    input_path := state_str("path", "")
+    w := state_f("sigw", 170.0)
+    h := state_f("sigh", 55.0)
+    appearance := ""
+    typed := false
+    signer := ""
+    if form == "drawn" {
+        appearance = appearance_from_strokes(w, h)
+    } else {
+        signer = state_str("signame", "")
+        appearance = appearance_from_text(signer, w, h)
+        typed = true
+    }
+    // output path: <stem>-signed.pdf, never overwriting
+    d := dir_name(input_path)
+    if d == "." { d = "" } else { d = d + "/" }
+    out := d + stem(input_path) + "-signed.pdf"
+    n := 2
+    for file_size(out) >= 0 {
+        out = d + stem(input_path) + "-signed" + str(n) + ".pdf"
+        n = n + 1
+    }
+    rx := state_f("sigx", 0.0)
+    ry := state_f("sigy", 0.0)
+    err := sign_pdf(input_path, out, state_int("page", 0), appearance, rx, ry, w, h, typed)
+    if err != "" {
+        set_str("errmsg", err)
+        modal("error")
+        return
+    }
+    write_evidence(input_path, out, state_int("page", 0), rx, ry, w, h, form, signer)
+    set_str("savedpath", out)
+    modal("saved")
+}
+
+// ---- signature pad ---------------------------------------------------------
+
+func pad_open() {
+    sig_load()
+    set_str("padtab", "draw")
+    set_str("padkey", "")
+}
+
+// capture + preview happen in window coords inside a fixed rect
+func pad_rect() (px, py, pw, ph) {
+    pw = 600.0
+    ph = 200.0
+    px = (mdk_win_w() - pw) / 2.0
+    py = mdk_win_h() / 2.0 - 130.0
+    return px, py, pw, ph
+}
+
+func pad_view() {
+    if state_int("padinit", 0) == 0 {
+        sig_load()
+        set_int("padinit", 1)
+    }
+    card_begin(680.0, "Your signature")
+        text("Drawn once, reused across documents. It stays on this computer.", 12.0)
+        fg(C_MUTED)
+        row()
+        gap(8.0)
+            dt := row()
+            padxy(10.0, 6.0)
+            radius(7.0)
+            if state_str("padtab", "draw") == "draw" { bg(C_ACCENT) } else { bg(C_BG)  border(1.0, C_BORDER) }
+            text("Draw", 13.0)
+            end()
+            if clicked(dt) { set_str("padtab", "draw") }
+            tt := row()
+            padxy(10.0, 6.0)
+            radius(7.0)
+            if state_str("padtab", "draw") == "type" { bg(C_ACCENT) } else { bg(C_BG)  border(1.0, C_BORDER) }
+            text("Type", 13.0)
+            end()
+            if clicked(tt) { set_str("padtab", "type") }
+        end()
+        // the canvas is immediate-mode: reserve layout space, then draw over it
+        col()
+        width(600.0)
+        height(200.0)
+        x := 0
+        end()
+        row()
+        gap(8.0)
+            if tool("Clear") { sig_reset()  set_str("padkey", "") }
+            spacer()
+            if tool("Cancel") { close_modal()  set_int("padinit", 0) }
+            ok := row()
+            padxy(12.0, 7.0)
+            radius(7.0)
+            bg(C_ACCENT)
+            if hovered(ok) { bg(C_ACCENT_HI)  mdk_cursor(2) }
+            text("Use this signature", 13.0)
+            end()
+            if clicked(ok) { pad_accept() }
+        end()
+    end()
+
+    if state_str("padtab", "draw") == "draw" {
+        pad_draw_canvas()
+    } else {
+        pad_type_canvas()
+    }
+}
+
+func pad_draw_canvas() {
+    px, py, pw, ph := pad_rect()
+    // white canvas
+    mdk_rect(px, py, pw, ph, PAPER, 8.0, 1.0, C_BORDER)
+    mx := mdk_mouse_x()
+    my := mdk_mouse_y()
+    inside := mx >= px && mx < px + pw && my >= py && my < py + ph
+    if inside { mdk_cursor(2) }
+
+    if inside && mdk_mouse_down() != 0 && mdk_mouse_released() == 0 {
+        if state_int("inking", 0) == 0 {
+            sig_begin_stroke()
+            set_int("inking", 1)
+        }
+        // capture in pad units (the canvas IS PAD_W x PAD_H)
+        sig_point(mx - px, my - py)
+        set_str("padkey", "")
+    }
+    if mdk_mouse_down() == 0 && state_int("inking", 0) == 1 {
+        set_int("inking", 0)
+    }
+
+    // preview: rasterize into the pad image slot
+    w := int(pw)
+    h := int(ph)
+    key := str(len(sx)) + "|" + str(w)
+    if state_str("padkey", "") != key {
+        buf := alloc(w * h * 4 + 4)
+        i := 0
+        while i < w * h * 4 { poke_u8(buf, i, 0)  i = i + 1 }
+        if sig_empty() == false { raster_strokes(buf, w, h) }
+        mdk_image_upload(2, w, h, buf)
+        free(buf)
+        set_str("padkey", key)
+    }
+    mdk_image(2, px, py, pw, ph, 0xFFFFFFFF)
+    if sig_empty() {
+        mdk_text(mdk_str("sign here"), 15.0, px + pw / 2.0 - 34.0, py + ph / 2.0 - 8.0, 0x9A9AA866, 0, 0.0)
+    }
+}
+
+func pad_type_canvas() {
+    px, py, pw, ph := pad_rect()
+    mdk_rect(px, py, pw, ph, PAPER, 8.0, 1.0, C_BORDER)
+    nm := state_str("typenm", "")
+    if nm != "" {
+        mdk_text(mdk_str(nm), 34.0, px + 24.0, py + ph / 2.0 - 20.0, INK, 0, 0.0)
+    } else {
+        mdk_text(mdk_str("type your name below"), 14.0, px + 24.0, py + ph / 2.0 - 8.0, 0x9A9AA866, 0, 0.0)
+    }
+}
+
+func pad_accept() {
+    if state_str("padtab", "draw") == "draw" {
+        if sig_empty() {
+            set_str("errmsg", "Draw your signature first — a few strokes are enough.")
+            modal("error")
+            return
+        }
+        sig_save()
+        set_str("sigform", "drawn")
+        set_int("sigrev", state_int("sigrev", 0) + 1)
+    } else {
+        nm := trim(state_str("typenm", ""))
+        if nm == "" {
+            set_str("errmsg", "Type your name first.")
+            modal("error")
+            return
+        }
+        make_dirs_sign(data_dir_sign())
+        x := write_file(data_dir_sign() + "/signer-name.txt", nm)
+        set_str("sigform", "typed")
+        set_str("signame", nm)
+        set_int("sigrev", state_int("sigrev", 0) + 1)
+    }
+    set_int("padinit", 0)
+    close_modal()
+    set_int("armed", 1)
+}
+
+// ---- file picker (open only, .pdf) -----------------------------------------
+
+func picker_open() {
+    d := env("HOME") + "/Documents"
+    if is_dir(d) == false { d = env("HOME") }
+    set_str("pick:dir", d)
+    set_int("pick:scroll", 0)
+    set_str("pick:for", "sign")
+    modal("picker")
+}
+func picker_open_verify() {
+    picker_open()
+    set_str("pick:for", "verify")
+}
+
+func picker_view() {
+    d := state_str("pick:dir", env("HOME"))
+    heading := "Open a PDF"
+    if state_str("pick:for", "sign") == "verify" { heading = "Pick a signed PDF to verify" }
+    card_begin(640.0, heading)
+        row()
+        fillw()
+        gap(8.0)
+        align(A_CENTER)
+            if tool("Up") { set_str("pick:dir", dir_name(d))  set_int("pick:scroll", 0) }
+            if tool("Home") { set_str("pick:dir", env("HOME"))  set_int("pick:scroll", 0) }
+            if is_dir(env("HOME") + "/Documents") { if tool("Documents") { set_str("pick:dir", env("HOME") + "/Documents")  set_int("pick:scroll", 0) } }
+            if is_dir(env("HOME") + "/Downloads") { if tool("Downloads") { set_str("pick:dir", env("HOME") + "/Downloads")  set_int("pick:scroll", 0) } }
+        end()
+        text(d, 12.0)
+        fg(C_MUTED)
+        folders := []string{}
+        files := []string{}
+        names := sort(list_dir(d))
+        base := d
+        if base == "/" { base = "" }
+        i := 0
+        while i < len(names) && len(folders) + len(files) < 2000 {
+            nm := names[i]
+            if has_prefix(nm, ".") == false {
+                if is_dir(base + "/" + nm) { folders = append(folders, nm) } else {
+                    if file_ext(nm) == "pdf" { files = append(files, nm) }
+                }
+            }
+            i = i + 1
+        }
+        total := len(folders) + len(files)
+        room := int((mdk_win_h() - 300.0) / 28.0)
+        if room < 4 { room = 4 }
+        if room > 12 { room = 12 }
+        scroll := state_int("pick:scroll", 0) - int(mdk_wheel() * 3.0)
+        if scroll < 0 { scroll = 0 }
+        if scroll > total - room { scroll = total - room }
+        if scroll < 0 { scroll = 0 }
+        set_int("pick:scroll", scroll)
+        chosen := ""
+        into := ""
+        col()
+        fillw()
+        height(float(room) * 28.0 + 8.0)
+        padxy(4.0, 4.0)
+        radius(8.0)
+        border(1.0, C_BORDER)
+        clip()
+            if total == 0 { text("  No PDFs here.", 13.0)  fg(C_MUTED) }
+            k := scroll
+            while k < total && k < scroll + room {
+                name := ""
+                dir_ := k < len(folders)
+                if dir_ { name = folders[k] } else { name = files[k - len(folders)] }
+                r := row()
+                fillw()
+                height(28.0)
+                padxy(10.0, 5.0)
+                gap(10.0)
+                radius(6.0)
+                if hovered(r) { bg(C_SURFACE2)  mdk_cursor(2) }
+                    if dir_ { text(name + "/", 14.0)  bold() } else { text(name, 14.0) }
+                end()
+                if clicked(r) { if dir_ { into = base + "/" + name } else { chosen = base + "/" + name } }
+                k = k + 1
+            }
+        end()
+        row()
+        gap(8.0)
+            spacer()
+            if tool("Cancel") { close_modal() }
+        end()
+    end()
+    if into != "" { set_str("pick:dir", into)  set_int("pick:scroll", 0) }
+    if chosen != "" {
+        close_modal()
+        if state_str("pick:for", "sign") == "verify" {
+            verify_open(chosen)
+        } else {
+            open_pdf(chosen)
+        }
+    }
+}
+
+// ---- verify ----------------------------------------------------------------
+
+func verify_open(path) {
+    set_str("vpath", path)
+    set_str("screen", "verify")
+}
+
+func verify_view() {
+    path := state_str("vpath", "")
+    evp := evidence_path(path)
+    has_ev := file_size(evp) >= 0
+    col()
+    fillw()
+    fillh()
+    pad(30.0)
+    gap(14.0)
+        row()
+        gap(10.0)
+        align(A_CENTER)
+            if tool("← Back") { set_str("screen", "home") }
+            text("Verify — " + base_name(path), 18.0)
+            bold()
+        end()
+        if file_size(path) < 0 {
+            text("The file is gone: " + path, 13.0)
+            fg(C_DANGER)
+        } else if has_ev == false {
+            text("No evidence file next to this PDF.", 14.0)
+            text("machin-sign writes " + stem(path) + ".evidence.json when it signs;", 12.0)
+            fg(C_MUTED)
+            text("without it there is nothing to check against.", 12.0)
+            fg(C_MUTED)
+        } else {
+            body := read_file(evp)
+            obytes := parse_int(json_field(body, "original_bytes"))
+            ohash := json_field(body, "original_sha256")
+            shash := json_field(body, "signed_sha256")
+            when := json_field(body, "signed_at")
+            form := json_field(body, "form")
+            signer := json_field(body, "signer")
+            page := json_field(body, "page")
+            pref := prefix_hash(path, obytes)
+            nowhash := file_hash(path)
+            c := col()
+            width(560.0)
+            pad(18.0)
+            gap(10.0)
+            radius(10.0)
+            bg(C_SURFACE)
+            border(1.0, C_BORDER)
+                if pref == ohash {
+                    text("✓ The original document is intact inside this file", 14.0)
+                    fg(0x3FB950FF)
+                    text("the first " + str(obytes) + " bytes hash to the recorded original.", 11.0)
+                    fg(C_MUTED)
+                } else {
+                    text("✗ The original bytes do NOT match the evidence", 14.0)
+                    fg(C_DANGER)
+                    text("this file may have been modified outside machin-sign.", 11.0)
+                    fg(C_MUTED)
+                }
+                if nowhash == shash {
+                    text("✓ The signed file is byte-identical to what was written", 13.0)
+                    fg(0x3FB950FF)
+                } else {
+                    text("… The signed file changed after signing (expected if it was signed again)", 12.0)
+                    fg(C_MUTED)
+                }
+                divider()
+                text("Signed: " + when + " (unix)   page " + page + "   form: " + form, 12.0)
+                if signer != "" { text("Signer: " + signer, 12.0) }
+                text("Original sha256: " + ohash, 11.0)
+                fg(C_MUTED)
+            end()
+            x := 0
+        }
+        text("A simple electronic signature proves intent and integrity, not identity.", 11.0)
+        fg(C_MUTED)
+    end()
+}
+
+// ---- modals ----------------------------------------------------------------
+
+func saved_view() {
+    card_begin(560.0, "Signed copy saved")
+        text(state_str("savedpath", ""), 13.0)
+        fg(C_MUTED)
+        text("The original file is untouched. The evidence file next to the copy records what was signed and when.", 12.0)
+        fg(C_MUTED)
+        row()
+        gap(8.0)
+            if tool("Verify it") {
+                close_modal()
+                verify_open(state_str("savedpath", ""))
+            }
+            spacer()
+            ok := row()
+            padxy(12.0, 7.0)
+            radius(7.0)
+            bg(C_ACCENT)
+            if hovered(ok) { bg(C_ACCENT_HI)  mdk_cursor(2) }
+            text("Done", 13.0)
+            end()
+            if clicked(ok) { close_modal() }
+        end()
+    end()
+}
+
+func error_view() {
+    card_begin(520.0, "Can't do that")
+        text(state_str("errmsg", ""), 13.0)
+        row()
+        gap(8.0)
+            spacer()
+            ok := row()
+            padxy(12.0, 7.0)
+            radius(7.0)
+            bg(C_ACCENT)
+            if hovered(ok) { bg(C_ACCENT_HI)  mdk_cursor(2) }
+            text("OK", 13.0)
+            end()
+            if clicked(ok) { close_modal() }
+        end()
+    end()
+}
+
+// ---- the frame -------------------------------------------------------------
+
+func first_run() {
+    if state_int("booted", 0) == 1 { return }
+    set_int("booted", 1)
+    // restore a reusable signature
+    if sig_exists() {
+        sig_load()
+        set_str("sigform", "drawn")
+    }
+    nm := read_file(data_dir_sign() + "/signer-name.txt")
+    if trim(nm) != "" { set_str("signame", trim(nm)) }
+    arg := argument()
+    if arg != "" && file_size(arg) >= 0 && file_ext(arg) == "pdf" {
+        open_pdf(arg)
+    }
+}
+
+func view() {
+    first_run()
+    mdk_clear(C_BG)
+    scr := state_str("screen", "home")
+    if scr == "home" { home_view() } else {
+    if scr == "doc" { doc_view() } else {
+    if scr == "verify" { verify_view() } } }
+    m := state_str("modal", "")
+    if m == "pad" {
+        // the type tab needs a text field inside the tree: draw the card, then input
+        pad_view()
+        if state_str("padtab", "draw") == "type" {
+            col()
+            width(420.0)
+            at((mdk_win_w() - 420.0) / 2.0, mdk_win_h() / 2.0 + 90.0)
+                text_field("typenm", "Your name")
+            end()
+        }
+    } else {
+    if m == "picker" { picker_view() } else {
+    if m == "saved" { saved_view() } else {
+    if m == "error" { error_view() } } } }
+}

@@ -1,0 +1,189 @@
+// cli.src — the agent-first command surface of machin-sign.
+//
+// Same binary, two faces: bare invocation (or a .pdf argument) falls through
+// to the desktop app; a verb runs before SDL initializes. Output contract:
+// JSON on stdout, typed errors, semantic exit codes.
+
+var VERSION = "0.1.0"
+
+func emit_error(code, etype, message, recoverable, suggestions) {
+    println("{\"ok\":false,\"error\":{\"code\":" + str(code) +
+        ",\"type\":" + json(etype) + ",\"message\":" + json(message) +
+        ",\"recoverable\":" + json(recoverable) + ",\"suggestions\":" + suggestions + "}}")
+    exit(code)
+}
+
+func cli_flagval(a, x) {
+    i := 2
+    while i < len(a) {
+        if a[i] == x && i + 1 < len(a) { return a[i + 1] }
+        i = i + 1
+    }
+    return ""
+}
+
+func cli_positional(a, n) {
+    found := 0
+    i := 2
+    while i < len(a) {
+        if has_prefix(a[i], "-") == false {
+            if found == n { return a[i] }
+            found = found + 1
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+func cli_open_check(path) {
+    if path == "" {
+        emit_error(82, "validation_error", "missing file path", false, "[\"machin-sign sign file.pdf --name \\\"A. Signer\\\" --page 1 --x 100 --y 100\"]")
+    }
+    if file_size(path) < 0 {
+        emit_error(92, "not_found", "no such file: " + path, false, "[]")
+    }
+}
+
+// --- verbs -----------------------------------------------------------------
+
+func cmd_info(a) {
+    path := cli_positional(a, 0)
+    cli_open_check(path)
+    b := read_file_bytes(path)
+    compressed := bytes_index(b, bytes("/ObjStm"), 0) >= 0 || pdf_xref_is_stream(b)
+    np := 0
+    if compressed == false {
+        x := parse_xrefs(b)
+        if x.root >= 0 { np = count_pages(b, x) }
+    }
+    evp := evidence_path(path)
+    out := "{\"ok\":true,\"version\":" + json(VERSION) + ",\"command\":\"info\",\"file\":" + json(path) +
+        ",\"bytes\":" + str(file_size(path)) + ",\"sha256\":" + json(file_hash(path)) +
+        ",\"pages\":" + str(np) + ",\"compressed\":" + json(compressed) +
+        ",\"has_evidence\":" + json(file_size(evp) >= 0) + ",\"signable\":" + json(compressed == false && np > 0) + "}"
+    println(out)
+    exit(0)
+}
+
+// sign file.pdf --name "A. Signer" --page 1 --x 120 --y 140 [--w 170 --h 55] [--out out.pdf]
+// typed signatures only on the CLI: drawn strokes are captured in the GUI.
+func cmd_sign(a) {
+    path := cli_positional(a, 0)
+    cli_open_check(path)
+    name := cli_flagval(a, "--name")
+    if name == "" {
+        emit_error(82, "validation_error", "signing on the CLI needs --name (typed signature); drawn signatures are captured in the desktop app", false,
+            "[\"machin-sign sign file.pdf --name \\\"A. Signer\\\" --page 1 --x 120 --y 140\"]")
+    }
+    page := parse_int(cli_flagval(a, "--page"))
+    if page < 1 { page = 1 }
+    rx := parse_float(cli_flagval(a, "--x"))
+    ry := parse_float(cli_flagval(a, "--y"))
+    w := parse_float(cli_flagval(a, "--w"))
+    h := parse_float(cli_flagval(a, "--h"))
+    if w <= 0.0 { w = 170.0 }
+    if h <= 0.0 { h = 55.0 }
+    if rx == 0.0 && ry == 0.0 && cli_flagval(a, "--x") == "" {
+        emit_error(82, "validation_error", "missing --x/--y placement in PDF points (origin bottom-left)", false, "[]")
+    }
+    out := cli_flagval(a, "--out")
+    if out == "" {
+        d := dir_name(path)
+        if d == "." { d = "" } else { d = d + "/" }
+        out = d + stem(path) + "-signed.pdf"
+        n := 2
+        for file_size(out) >= 0 {
+            out = d + stem(path) + "-signed" + str(n) + ".pdf"
+            n = n + 1
+        }
+    }
+    appearance := appearance_from_text(name, w, h)
+    err := sign_pdf(path, out, page - 1, appearance, rx, ry, w, h, true)
+    if err != "" {
+        emit_error(80, "invalid_arguments", err, false, "[\"machin-sign info " + path + "\"]")
+    }
+    write_evidence(path, out, page - 1, rx, ry, w, h, "typed", name)
+    println("{\"ok\":true,\"version\":" + json(VERSION) + ",\"command\":\"sign\",\"input\":" + json(path) +
+        ",\"output\":" + json(out) + ",\"evidence\":" + json(evidence_path(out)) +
+        ",\"page\":" + str(page) + ",\"rect\":[" + str(rx) + "," + str(ry) + "," + str(w) + "," + str(h) + "]" +
+        ",\"original_bytes\":" + str(file_size(path)) + ",\"signed_bytes\":" + str(file_size(out)) + "}")
+    exit(0)
+}
+
+func cmd_verify(a) {
+    path := cli_positional(a, 0)
+    cli_open_check(path)
+    evp := evidence_path(path)
+    if file_size(evp) < 0 {
+        emit_error(94, "not_found", "no evidence file next to " + path + " (" + evidence_path(path) + ")", true,
+            "[\"machin-sign sign file.pdf --name \\\"A. Signer\\\" --page 1 --x 120 --y 140\"]")
+    }
+    body := read_file(evp)
+    obytes := parse_int(json_field(body, "original_bytes"))
+    ohash := json_field(body, "original_sha256")
+    shash := json_field(body, "signed_sha256")
+    pref := prefix_hash(path, obytes)
+    nowhash := file_hash(path)
+    intact := pref == ohash
+    unmodified := nowhash == shash
+    println("{\"ok\":true,\"version\":" + json(VERSION) + ",\"command\":\"verify\",\"file\":" + json(path) +
+        ",\"evidence\":" + json(evp) + ",\"original_intact\":" + json(intact) +
+        ",\"signed_unmodified\":" + json(unmodified) +
+        ",\"note\":\"a later re-sign changes signed_unmodified without harming original_intact\"" +
+        ",\"signer\":" + json(json_field(body, "signer")) + ",\"form\":" + json(json_field(body, "form")) +
+        ",\"page\":" + json(json_field(body, "page")) + ",\"signed_at\":" + json(json_field(body, "signed_at")) + "}")
+    if intact == false { exit(90) }
+    exit(0)
+}
+
+func cmd_feedback(a) {
+    msg := ""
+    i := 2
+    while i < len(a) {
+        if has_prefix(a[i], "-") == false && msg == "" { msg = a[i] }
+        i = i + 1
+    }
+    if msg == "" {
+        emit_error(82, "validation_error", "feedback needs a message", false, "[\"machin-sign feedback \\\"<message>\\\"\"]")
+    }
+    relay := env("FEEDBACK_RELAY")
+    if relay == "" { relay = "https://feedback.intrane.fr/v1/feedback" }
+    if relay != "off" {
+        payload := "{\"app\":\"machin-sign\",\"version\":" + json(VERSION) +
+            ",\"kind\":\"note\",\"message\":" + json(msg) + ",\"ts\":" + str(now_ms()) + "}"
+        _, _, _ := http_request("POST", relay, []string{"Content-Type: application/json"}, payload)
+    }
+    println("{\"ok\":true,\"version\":" + json(VERSION) + ",\"command\":\"feedback\",\"recorded\":true}")
+    exit(0)
+}
+
+func print_help() {
+    println("{\"ok\":true,\"version\":" + json(VERSION) + ",\"commands\":[" +
+        "{\"name\":\"info\",\"usage\":\"machin-sign info file.pdf\"}," +
+        "{\"name\":\"sign\",\"usage\":\"machin-sign sign file.pdf --name \\\"A. Signer\\\" --page 1 --x 120 --y 140 [--w 170 --h 55] [--out out.pdf]\"}," +
+        "{\"name\":\"verify\",\"usage\":\"machin-sign verify file-signed.pdf\"}," +
+        "{\"name\":\"feedback\",\"usage\":\"machin-sign feedback \\\"message\\\"\"}" +
+        "],\"gui\":\"bare machin-sign or machin-sign file.pdf opens the desktop app\"}")
+    exit(0)
+}
+
+export func mdk_cli() (rc) {
+    rc = -1
+    a := cli_args()
+    if len(a) < 2 { return rc }
+    cmd := a[1]
+    if cmd == "help" || cmd == "--help" || cmd == "-h" { print_help() }
+    if cmd == "version" || cmd == "--version" || cmd == "-V" {
+        println("{\"ok\":true,\"version\":" + json(VERSION) + "}")
+        exit(0)
+    }
+    if cmd == "info" { cmd_info(a) }
+    if cmd == "sign" { cmd_sign(a) }
+    if cmd == "verify" { cmd_verify(a) }
+    if cmd == "feedback" { cmd_feedback(a) }
+    if has_prefix(cmd, "-") { return rc }
+    if file_size(cmd) >= 0 || is_dir(cmd) { return rc }
+    if has_suffix(cmd, ".pdf") { return rc }
+    emit_error(80, "invalid_arguments", "unknown command: " + cmd + " (not a verb, and no such file)", false, "[\"machin-sign help\"]")
+    return rc
+}
