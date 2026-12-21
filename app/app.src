@@ -425,10 +425,12 @@ func doc_view() {
         if state_str("modal", "") == "" {
             if key(K_LEFT) && pg > 0 { set_int("page", pg - 1)  set_str("rkey", "") }
             if key(K_RIGHT) && (np == 0 || pg + 1 < np) { set_int("page", pg + 1)  set_str("rkey", "") }
+            if ctrl() && key(29) { sig_undo() }
         }
         spacer()
         if state_int("placed", 0) == 1 {
             if tool("Clear placement") {
+                sig_snapshot()
                 set_int("placed", 0)
             }
         }
@@ -507,11 +509,13 @@ func doc_view() {
     if state_int("armed", 0) == 1 && on_page {
         mdk_cursor(2)
         if mdk_mouse_down() != 0 {
+            sig_snapshot()
             pxp, pyp := win_to_pdf(mx, my)
             sig_centered_at(pxp, pyp)
             clamp_sig()
             set_int("placed", 1)
             set_int("armed", 0)
+            set_int("placecool", 1)
             set_int("sigrev", state_int("sigrev", 0) + 1)
         }
     }
@@ -527,11 +531,13 @@ func doc_view() {
         // drag: press inside the rect, follow the mouse until release
         in_rect := mx >= sx0w && mx < sx0w + swpx && my >= sy0w && my < sy0w + shpx
         if in_rect { mdk_cursor(2) }
-        if in_rect && mdk_mouse_down() != 0 && state_int("dragging", 0) == 0 {
+        if in_rect && mdk_mouse_down() != 0 && state_int("dragging", 0) == 0 && state_int("placecool", 0) == 0 {
+            sig_snapshot()
             set_int("dragging", 1)
             set_f("dragdx", mx - sx0w)
             set_f("dragdy", my - sy0w)
         }
+        if mdk_mouse_down() == 0 { set_int("placecool", 0) }
         if state_int("dragging", 0) == 1 {
             nx := mx - state_f("dragdx", 0.0)
             ny := my - state_f("dragdy", 0.0)
@@ -559,8 +565,12 @@ func doc_view() {
                 mdk_text(mdk_str(nm), sx0w + 8.0, sy0w + shpx / 2.0 - 8.0, 16.0, 0x18188CFF, 0, 0.0)
             }
         }
-        // selection frame
+        // selection frame + drag affordance (hovering the frame)
         mdk_rect(sx0w - 1.0, sy0w - 1.0, swpx + 2.0, shpx + 2.0, 0x6E56CF22, 3.0, 1.0, C_ACCENT)
+        if in_rect && state_int("dragging", 0) == 0 {
+            mdk_rect(sx0w, sy0w - 22.0, 108.0, 18.0, 0x16161ADD, 4.0, 0.0, 0)
+            mdk_text(mdk_str("drag to move"), sx0w + 8.0, sy0w - 19.0, 11.0, 0xD8D8E2FF, 0, 0.0)
+        }
     }
 
     ensure_sig_image()
@@ -957,7 +967,7 @@ func verify_view() {
                 divider()
                 text("Signed: " + when + " (unix)   page " + page + "   form: " + form, 12.0)
                 if signer != "" { text("Signer: " + signer, 12.0) }
-                text("Original sha256: " + ohash, 11.0)
+                text("Original fingerprint (sha256): " + ohash, 11.0)
                 fg(C_MUTED)
             end()
             x := 0
@@ -1063,6 +1073,26 @@ func unsaved_view() {
     end()
 }
 
+func sig_snapshot() {
+    set_f("undo_x", state_f("sigx", 0.0))
+    set_f("undo_y", state_f("sigy", 0.0))
+    set_f("undo_w", state_f("sigw", 170.0))
+    set_f("undo_h", state_f("sigh", 55.0))
+    set_int("undo_placed", state_int("placed", 0))
+    set_int("undo_valid", 1)
+}
+
+func sig_undo() {
+    if state_int("undo_valid", 0) == 0 { return }
+    set_f("sigx", state_f("undo_x", 0.0))
+    set_f("sigy", state_f("undo_y", 0.0))
+    set_f("sigw", state_f("undo_w", 170.0))
+    set_f("sigh", state_f("undo_h", 55.0))
+    set_int("placed", state_int("undo_placed", 0))
+    set_int("sigrev", state_int("sigrev", 0) + 1)
+    set_int("undo_valid", 0)
+}
+
 func view() {
     first_run()
     app_keys()
@@ -1090,7 +1120,7 @@ func view() {
     if m == "error" { error_view() } } } } }
     if g_testing == 1 {
         set_int("frameno", state_int("frameno", 0) + 1)
-        line := "f" + str(state_int("frameno", 0)) + " focus [" + mdk_get_str("_focus", "") + "] typenm [" + state_str("typenm", "") + "] mx " + str(int(mdk_mouse_x())) + " " + str(int(mdk_mouse_y())) + " px " + str(int(mdk_press_x())) + " " + str(int(mdk_press_y())) + " rel " + str(mdk_mouse_released()) + " down " + str(mdk_mouse_down()) + " armed " + str(state_int("armed", 0)) + " placed " + str(state_int("placed", 0)) + " form " + state_str("sigform", "-") + " modal " + state_str("modal", "-") + "\n"
+        line := "f" + str(state_int("frameno", 0)) + " focus [" + mdk_get_str("_focus", "") + "] typenm [" + state_str("typenm", "") + "] mx " + str(int(mdk_mouse_x())) + " " + str(int(mdk_mouse_y())) + " px " + str(int(mdk_press_x())) + " " + str(int(mdk_press_y())) + " rel " + str(mdk_mouse_released()) + " down " + str(mdk_mouse_down()) + " armed " + str(state_int("armed", 0)) + " placed " + str(state_int("placed", 0)) + " form " + state_str("sigform", "-") + " modal " + state_str("modal", "-") + " uv " + str(state_int("undo_valid", 0)) + " ctrl " + str(ctrl()) + "\n"
         set_str("focuslog", state_str("focuslog", "") + line)  x := write_file("/tmp/sign-focus.txt", state_str("focuslog", ""))
         x2 := write_file("/tmp/sign-spots.txt", g_spots)  g_spots = ""
     }
