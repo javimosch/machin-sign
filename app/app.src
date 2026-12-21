@@ -219,7 +219,12 @@ func open_pdf(path) {
     set_int("placed", 0)
     set_int("armed", 0)
     set_str("err", "")
-    remember(path)
+    // recents are for files this app can actually open — a compressed or
+    // corrupt PDF in the list is a trap that only re-shows the error
+    b := read_file_bytes(path)
+    if len(b) >= 100 && bytes_index(b, bytes("/ObjStm"), 0) < 0 && pdf_xref_is_stream(b) == false {
+        remember(path)
+    }
 }
 
 // render the current page if the cache key changed; upload to slot 0
@@ -256,8 +261,15 @@ func count_doc_pages() {
     if state_int("pages", 0) > 0 { return }
     b := read_file_bytes(state_str("path", ""))
     if len(b) < 100 { return }
+    if bytes_index(b, bytes("/ObjStm"), 0) >= 0 || pdf_xref_is_stream(b) {
+        set_str("err", "this PDF uses compressed object streams, which this version cannot display — export or print it to PDF again and retry")
+        return
+    }
     x := parse_xrefs(b)
-    if x.root < 0 { return }
+    if x.root < 0 {
+        if state_str("err", "") == "" { set_str("err", "this PDF cannot be parsed — it may be corrupt or use features this version does not support") }
+        return
+    }
     n := count_pages(b, x)
     if n > 0 { set_int("pages", n) }
 }
@@ -453,9 +465,9 @@ func doc_view() {
             bold()
             c := col()
             width(520.0)
-            text(state_str("err", ""), 13.0)
+            align(A_STRETCH)
+            para(state_str("err", ""), 13.0)
             fg(C_MUTED)
-            x := 0
             end()
             text("Nothing was modified.", 12.0)
             fg(C_MUTED)
