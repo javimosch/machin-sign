@@ -1,13 +1,55 @@
 # machin-sign
 
-Local-first document signing, part of the Machin 365 suite. Early spike stage:
-`spike/pdfsign.src` proves a machin program can stamp a vector signature overlay
-onto a real PDF page as an incremental update (original bytes untouched).
+Local-first PDF signing, part of the Machin 365 suite. One binary, two faces:
+a desktop app for people and an agent-first CLI for scripts.
+
+**The file never leaves the computer. Signing is local. The original is never
+overwritten.**
+
+## Desktop app
+
+Open a PDF, draw your signature once (or type it) and reuse it across
+documents, place it on the page with the mouse, drag to adjust, save a signed
+copy next to the original. An evidence file beside the copy records the
+fingerprints of the original and the signed file; the verify view checks both.
+
+## CLI
 
 ```
-machin build spike/pdfsign.mfl -o pdfsign
-./pdfsign in.pdf out.pdf page x y     # page is 1-based, x/y in PDF points from bottom-left
+machin-sign info file.pdf
+machin-sign sign file.pdf --name "A. Signer" --page 1 --x 120 --y 140 [--w 170 --h 55] [--out out.pdf]
+machin-sign verify file-signed.pdf
+machin-sign feedback "message"
 ```
 
-Scope cuts, reported loudly when hit: classic xref tables only, no object
-streams. See the machin-365 epic `machin-365-mwi` for the product decisions.
+JSON on stdout, typed errors, semantic exit codes (80 unsupported, 92 not
+found, 94 no evidence). Drawn signatures are captured in the desktop app;
+the CLI signs typed signatures.
+
+## Honest limits
+
+- PDFs with compressed object streams (xref streams) cannot be read yet —
+  export or print them to PDF again first. The app says so rather than
+  guessing.
+- A simple electronic signature proves intent and integrity, not identity.
+  This is not a qualified (QES) signature.
+
+## Install
+
+Download the binary for your architecture from the
+[latest release](https://github.com/javimosch/machin-sign/releases/latest),
+or install it from the Machin 365 launcher, which verifies the checksum in
+`catalog.json` and keeps the binary current.
+
+## Build
+
+```
+ci/toolchain.sh /tmp/tc   # pinned machin compiler + machin-desktop
+. /tmp/tc/env 2>/dev/null # or read its output: MACHIN=.. MDK_DESKTOP=..
+./build.sh                # -> build/machin-sign
+test/run.sh               # write-engine + CLI round-trip tests
+ci/check-starts.sh build/machin-sign   # clean-container smoke, needs docker
+```
+
+`spike/` holds the original write-engine proof of concept; `test/fixtures/`
+has the real-world PDFs the tests run against.
