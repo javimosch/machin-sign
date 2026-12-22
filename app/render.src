@@ -401,18 +401,33 @@ func reify_pdf(b, x) {
         i = i + 1
     }
 
-    out := bytes("%PDF-1.4\n")
+    // emission is one big buffer — per-object bytes_concat is quadratic and
+    // kills big files (a 148MB art book hits the Downloads corpus)
+    total := 9
+    i = 0
+    for i < len(onums) {
+        total = total + len(str(onums[i])) + 10 + len(obodies[i]) + 9
+        i = i + 1
+    }
+    buf := alloc(total + len(onums) * 40 + 300)
+    pos := 9
+    hdr := bytes("%PDF-1.4\n")
+    poke_bytes(buf, 0, hdr)
     offs := []int{}
     i = 0
     for i < len(onums) {
-        offs = append(offs, len(out))
-        out = bytes_concat(out, bytes(str(onums[i]) + " 0 obj\n"))
-        out = bytes_concat(out, obodies[i])
-        out = bytes_concat(out, bytes("\nendobj\n"))
+        offs = append(offs, pos)
+        oh := bytes(str(onums[i]) + " 0 obj\n")
+        poke_bytes(buf, pos, oh)
+        pos = pos + len(oh)
+        poke_bytes(buf, pos, obodies[i])
+        pos = pos + len(obodies[i])
+        tl := bytes("\nendobj\n")
+        poke_bytes(buf, pos, tl)
+        pos = pos + len(tl)
         i = i + 1
     }
-
-    xoff := len(out)
+    xoff := pos
     xstr := "xref\n"
     i = 0
     maxnum := 0
@@ -431,8 +446,10 @@ func reify_pdf(b, x) {
     }
     if x.root >= 0 && x.root > maxnum { maxnum = x.root }
     xstr = xstr + "trailer\n<< /Size " + str(maxnum + 1) + " /Root " + str(x.root) + " 0 R >>\nstartxref\n" + str(xoff) + "\n%%EOF\n"
-    out = bytes_concat(out, bytes(xstr))
-    return out
+    xb := bytes(xstr)
+    poke_bytes(buf, pos, xb)
+    pos = pos + len(xb)
+    return ptr_bytes(buf, pos)
 }
 
 func parse_xrefs(b) {
@@ -1878,10 +1895,35 @@ func render_pdf_page(path, page_wanted, scale) {
                 vfr = int(of[nargs - 1] * 255.0)
                 vfg = vfr
                 vfb = vfr
+            } else if (op == "sc" || op == "scn") && nargs >= 4 {
+                ck := of[nargs - 4]
+                mk := of[nargs - 3]
+                yk := of[nargs - 2]
+                kk := of[nargs - 1]
+                vfr = int((1.0 - ck) * (1.0 - kk) * 255.0)
+                vfg = int((1.0 - mk) * (1.0 - kk) * 255.0)
+                vfb = int((1.0 - yk) * (1.0 - kk) * 255.0)
             } else if (op == "sc" || op == "scn") && nargs >= 3 {
                 vfr = int(of[nargs - 3] * 255.0)
                 vfg = int(of[nargs - 2] * 255.0)
                 vfb = int(of[nargs - 1] * 255.0)
+            } else if op == "k" && nargs >= 4 {
+                // cmyk nonstroking — naive conversion
+                ck := of[nargs - 4]
+                mk := of[nargs - 3]
+                yk := of[nargs - 2]
+                kk := of[nargs - 1]
+                vfr = int((1.0 - ck) * (1.0 - kk) * 255.0)
+                vfg = int((1.0 - mk) * (1.0 - kk) * 255.0)
+                vfb = int((1.0 - yk) * (1.0 - kk) * 255.0)
+            } else if op == "K" && nargs >= 4 {
+                ck := of[nargs - 4]
+                mk := of[nargs - 3]
+                yk := of[nargs - 2]
+                kk := of[nargs - 1]
+                sr = int((1.0 - ck) * (1.0 - kk) * 255.0)
+                sg = int((1.0 - mk) * (1.0 - kk) * 255.0)
+                sb = int((1.0 - yk) * (1.0 - kk) * 255.0)
             } else if (op == "sc" || op == "scn") && nargs >= 1 {
                 vfr = int(of[nargs - 1] * 255.0)
                 vfg = vfr

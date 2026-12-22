@@ -164,8 +164,17 @@ func sign_pdf(input_path, output_path, page_index, appearance, rx, ry, rw, rh, t
     xstr = xstr + "trailer\n<< /Size " + str(x.size + len(nums_new) - 1) + " /Root " + str(x.root) + " 0 R /Prev " + str(x.xref_pos) + " >>\nstartxref\n" + str(xoff) + "\n%%EOF\n"
     chunks = append(chunks, bytes(xstr))
 
-    out := orig
-    for _, c := range chunks { out = bytes_concat(out, c) }
+    // one buffer, no repeated copies of the (possibly huge) original
+    total := len(orig)
+    for _, c := range chunks { total = total + len(c) }
+    buf := alloc(total + 4)
+    poke_bytes(buf, 0, orig)
+    pos := len(orig)
+    for _, c := range chunks {
+        poke_bytes(buf, pos, c)
+        pos = pos + len(c)
+    }
+    out := ptr_bytes(buf, pos)
     if write_file_bytes(output_path, out) < 0 { return "cannot write " + output_path }
     return ""
 }
