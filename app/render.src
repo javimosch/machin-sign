@@ -655,12 +655,16 @@ func blit_img(target, tw, th, spx, iw, ih, x0, y0, x1, y1) {
     if dw < 1 || dh < 1 { return }
     dy2 := y1
     if dy2 > th { dy2 = th }
+    if float(dy2) > cy1 { dy2 = int(cy1) }
     dx2 := x1
     if dx2 > tw { dx2 = tw }
+    if float(dx2) > cx1 { dx2 = int(cx1) }
     sy := y0
     if sy < 0 { sy = 0 }
+    if float(sy) < cy0 { sy = int(cy0) }
     sx := x0
     if sx < 0 { sx = 0 }
+    if float(sx) < cx0 { sx = int(cx0) }
     yy := sy
     for yy < dy2 {
         v := float(yy - y0) / float(dh)
@@ -707,6 +711,45 @@ func blit_img(target, tw, th, spx, iw, ih, x0, y0, x1, y1) {
 // expand raw flate-decoded image samples into an rgba buffer in memory.
 // channels: 1 gray, 3 rgb, 4 cmyk. returns the buffer ptr and writes nothing
 // when bpc is not 8 (unsupported).
+
+// 1-bit grayscale expansion: rows are ceil(iw/8) bytes, msb first.
+// bit 1 -> white, bit 0 -> black (pdf default decode for 1-bit images)
+func expand_bits(data, iw, ih) {
+    out := alloc(iw * ih * 4)
+    rowbytes := (iw + 7) / 8
+    y := 0
+    for y < ih {
+        x2 := 0
+        for x2 < iw {
+            bo := y * rowbytes + x2 / 8
+            bit := 0
+            if bo < len(data) {
+                bv := byte_at(data, bo)
+                bit = bv - bv / 2 * 2
+                shift := 7 - x2 - x2 / 8 * 8
+                bit = bv / pow2i(shift) - bv / pow2i(shift) / 2 * 2
+            }
+            v := 0
+            if bit == 1 { v = 255 }
+            pi := (y * iw + x2) * 4
+            poke_i8(out, pi, v)
+            poke_i8(out, pi + 1, v)
+            poke_i8(out, pi + 2, v)
+            poke_i8(out, pi + 3, 255)
+            x2 = x2 + 1
+        }
+        y = y + 1
+    }
+    return out
+}
+
+func pow2i(n) {
+    r := 1
+    i := 0
+    for i < n { r = r * 2  i = i + 1 }
+    return r
+}
+
 func expand_samples(data, iw, ih, channels) {
     out := alloc(iw * ih * 4)
     npx := iw * ih
@@ -1977,12 +2020,21 @@ func render_pdf_page(path, page_wanted, scale) {
                                     iw = int(peek_i64(whbuf, 0))
                                     ih = int(peek_i64(whbuf, 8))
                                 }
-                            } else if len(raw) >= iw * ih * 3 {
-                                // flate-decoded samples — channels from colorspace
-                                nch := 3
-                                if bytes_index(bytes_sub(b, csspan[0], csspan[1]), bytes("DeviceGray"), 0) >= 0 { nch = 1 }
-                                if bytes_index(bytes_sub(b, csspan[0], csspan[1]), bytes("DeviceCMYK"), 0) >= 0 { nch = 4 }
-                                rgba = expand_samples(raw, iw, ih, nch)
+                            } else {
+                                // flate-decoded samples — infer layout from the data itself
+                                bpcspan := dict_get(b, xo_start, "BitsPerComponent")
+                                bpc := 8
+                                if bpcspan[0] >= 0 { bpc = int_at(b, bpcspan[0]) }
+                                rowbytes := (iw + 7) / 8
+                                if bpc == 1 && len(raw) >= rowbytes * ih {
+                                    rgba = expand_bits(raw, iw, ih)
+                                } else if len(raw) >= iw * ih * 4 && len(raw) < iw * ih * 3 * 2 {
+                                    rgba = expand_samples(raw, iw, ih, 4)
+                                } else if len(raw) >= iw * ih * 3 {
+                                    rgba = expand_samples(raw, iw, ih, 3)
+                                } else if len(raw) >= iw * ih {
+                                    rgba = expand_samples(raw, iw, ih, 1)
+                                }
                             }
                             if rgba != 0 {
                                 // unit square corners through the ctm, then to device
