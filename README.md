@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/icon.svg" width="112" alt="machin-sign — a signature squiggle in ink"></p>
+
 # machin-sign
 
 Local-first PDF signing, part of the Machin 365 suite. One binary, two faces:
@@ -10,8 +12,10 @@ overwritten.**
 
 Open a PDF, draw your signature once (or type it) and reuse it across
 documents, place it on the page with the mouse, drag to adjust, save a signed
-copy next to the original. An evidence file beside the copy records the
-fingerprints of the original and the signed file; the verify view checks both.
+copy next to the original. Signatures are named profiles, so a family can
+share one computer — switching signers is one click. An evidence file beside
+the copy records the fingerprints of the original and the signed file, the
+signer and the placement; the verify view checks both.
 
 ## CLI
 

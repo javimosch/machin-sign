@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>machin-sign — local-first PDF signing</title>
+<meta name="description" content="Sign PDFs on your own computer. One binary, a desktop app for people and a JSON CLI for agents. The file never leaves the machine; the original is never overwritten.">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<meta property="og:type" content="website">
+<meta property="og:title" content="machin-sign — local-first PDF signing">
+<meta property="og:description" content="The file never leaves the computer. Signing is local. The original is never overwritten.">
+<meta property="og:url" content="https://javimosch.github.io/machin-sign/">
+<meta property="og:image" content="https://javimosch.github.io/machin-sign/og.png">
+<meta name="twitter:card" content="summary_large_image">
+<style>
+:root{
+  --accent:#6E56CF; --accent-hi:#8A74E8; --ink:#2b2ba8;
+  --bg:#ffffff; --surface:#f6f6f9; --border:#e2e2ea; --text:#1c1c22; --muted:#63636e;
+  --code-bg:#16161a; --code-text:#d8d8e2;
+}
+@media (prefers-color-scheme: dark){
+  :root{
+    --bg:#16161a; --surface:#1e1e24; --border:#30303c; --text:#e8e8ee; --muted:#9a9aa8;
+    --code-bg:#0e0e12;
+  }
+}
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;background:var(--bg);color:var(--text);line-height:1.6}
+a{color:var(--accent)}
+nav{max-width:960px;margin:0 auto;padding:18px 24px;display:flex;align-items:center;gap:10px;font-size:15px}
+nav img{width:26px;border-radius:6px}
+nav .name{font-weight:650}
+nav .sp{flex:1}
+nav a{color:var(--muted);text-decoration:none;margin-left:22px}
+nav a:hover{color:var(--text)}
+.hero{max-width:960px;margin:0 auto;padding:72px 24px 56px;text-align:center}
+.hero img.icon{width:128px;border-radius:22px;box-shadow:0 8px 32px #0002}
+.hero h1{font-size:44px;letter-spacing:-1.5px;margin-top:28px}
+.hero p.sub{font-size:20px;color:var(--muted);max-width:620px;margin:16px auto 0}
+.hero .btns{margin-top:34px;display:flex;gap:14px;justify-content:center;flex-wrap:wrap}
+.btn{display:inline-block;padding:12px 24px;border-radius:10px;text-decoration:none;font-weight:600;font-size:15px}
+.btn.primary{background:var(--accent);color:#fff}
+.btn.primary:hover{background:var(--accent-hi)}
+.btn.ghost{border:1px solid var(--border);color:var(--text)}
+.btn.ghost:hover{border-color:var(--muted)}
+.hero .note{margin-top:18px;font-size:13px;color:var(--muted)}
+main{max-width:960px;margin:0 auto;padding:0 24px 80px}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:16px;margin-top:56px}
+.card{background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:24px}
+.card h3{font-size:17px;margin-bottom:8px}
+.card p{font-size:14.5px;color:var(--muted)}
+section{margin-top:64px}
+section h2{font-size:26px;letter-spacing:-0.5px;margin-bottom:18px}
+.term{white-space:pre;background:var(--code-bg);color:var(--code-text);border-radius:12px;padding:22px 24px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:13.5px;line-height:1.75;overflow-x:auto;border:1px solid var(--border)}
+.term .c{color:#6a6a78}
+.term .k{color:#8A74E8}
+.stats{display:flex;gap:40px;flex-wrap:wrap;margin-top:24px}
+.stat .n{font-size:30px;font-weight:700;letter-spacing:-1px}
+.stat .l{font-size:13px;color:var(--muted)}
+ul.limits{list-style:none;margin-top:8px}
+ul.limits li{padding:14px 0;border-bottom:1px solid var(--border);font-size:15px;color:var(--muted)}
+ul.limits li:last-child{border-bottom:none}
+ul.limits li b{color:var(--text);font-weight:600}
+.warn{background:var(--surface);border:1px solid var(--border);border-left:4px solid var(--accent);border-radius:10px;padding:18px 22px;font-size:14.5px;color:var(--muted);margin-top:20px}
+footer{max-width:960px;margin:0 auto;padding:36px 24px 48px;font-size:13px;color:var(--muted);border-top:1px solid var(--border)}
+</style>
+</head>
+<body>
+<nav>
+  <img src="icon.svg" alt="">
+  <span class="name">machin-sign</span>
+  <span class="sp"></span>
+  <a href="#cli">CLI</a>
+  <a href="#limits">Honest limits</a>
+  <a href="https://github.com/javimosch/machin-sign">GitHub</a>
+</nav>
+
+<div class="hero">
+  <img class="icon" src="icon.svg" alt="machin-sign icon — a signature squiggle in ink">
+  <h1>Sign PDFs on your own computer.</h1>
+  <p class="sub">The file never leaves the machine. Signing is local. The original is never overwritten.</p>
+  <div class="btns">
+    <a class="btn primary" href="https://github.com/javimosch/machin-sign/releases/latest">Download the binary</a>
+    <a class="btn ghost" href="https://github.com/javimosch/machin-sign">Source on GitHub</a>
+  </div>
+  <div class="note">Linux amd64 &amp; arm64 · one ~3 MB binary · no account, no cloud</div>
+</div>
+
+<main>
+  <div class="cards">
+    <div class="card">
+      <h3>A desktop app for people</h3>
+      <p>Open a PDF, draw your signature once — or type it — and reuse it across documents. Place it with the mouse, drag to adjust, save a signed copy next to the original.</p>
+    </div>
+    <div class="card">
+      <h3>A CLI for agents</h3>
+      <p><code>info</code>, <code>sign</code>, <code>verify</code> — JSON on stdout, typed errors, semantic exit codes. Scripts and AI agents sign without a display.</p>
+    </div>
+    <div class="card">
+      <h3>Families share a computer</h3>
+      <p>Signatures are named profiles. Everyone in the household keeps their own — switching signers is one click.</p>
+    </div>
+    <div class="card">
+      <h3>An evidence chain</h3>
+      <p>Beside every signed copy, an evidence file records the SHA-256 of original and signed file, the signer, the page and the placement. The verify view re-checks both fingerprints.</p>
+    </div>
+  </div>
+
+  <section id="cli">
+    <h2>The command line</h2>
+    <div class="term"><span class="c"># what is this file?</span>
+machin-sign <span class="k">info</span> contract.pdf
+
+<span class="c"># sign page 1 — typed signature, explicit placement</span>
+machin-sign <span class="k">sign</span> contract.pdf --name <span class="k">"A. Signer"</span> --x 120 --y 140
+
+<span class="c"># check a signed copy against its evidence</span>
+machin-sign <span class="k">verify</span> contract-signed.pdf
+<span class="c"># → exit 0, both hashes match · exit 94, no evidence · exit 92, no file</span></div>
+  </section>
+
+  <section id="limits">
+    <h2>Honest limits</h2>
+    <ul class="limits">
+      <li><b>The preview renderer is not a full PDF renderer.</b> It covers the common cases — compressed object/xref streams, embedded TrueType fonts (Type1 and CID/Type0), base-14 fonts via system fallbacks, jpeg/flate images, clip rectangles. Known gaps: CIDToGIDMap streams, ICC color correction, patterns, transparency groups. Where the preview differs from a real renderer, <b>the signed copy is still correct</b> — signing never depends on the preview.</li>
+      <li><b>This is a simple electronic signature.</b> It proves intent and integrity, not identity. It is not a qualified (QES) signature.</li>
+    </ul>
+    <div class="warn">Peak memory scales with input size for compressed PDFs (the document is decoded in memory). Irrelevant for normal files; a 150&nbsp;MB scanned book needs about 1.5&nbsp;GB transiently.</div>
+  </section>
+
+  <section>
+    <h2>Part of Machin 365</h2>
+    <p style="color:var(--muted);font-size:15px">Install it from the <a href="https://github.com/javimosch/machin-365">Machin 365 launcher</a>, which verifies the checksum in <code>catalog.json</code> and keeps the binary current — or download it directly from the <a href="https://github.com/javimosch/machin-sign/releases/latest">latest release</a>.</p>
+  </section>
+</main>
+
+<footer>
+  machin-sign · local-first PDF signing · the file never leaves your computer.
+</footer>
+</body>
+</html>
