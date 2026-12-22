@@ -222,7 +222,7 @@ func open_pdf(path) {
     // recents are for files this app can actually open — a compressed or
     // corrupt PDF in the list is a trap that only re-shows the error
     b := read_file_bytes(path)
-    if len(b) >= 100 && bytes_index(b, bytes("/ObjStm"), 0) < 0 && pdf_xref_is_stream(b) == false {
+    if len(b) >= 100 {
         remember(path)
     }
 }
@@ -262,8 +262,8 @@ func count_doc_pages() {
     b := read_file_bytes(state_str("path", ""))
     if len(b) < 100 { return }
     if bytes_index(b, bytes("/ObjStm"), 0) >= 0 || pdf_xref_is_stream(b) {
-        set_str("err", "this PDF uses compressed object streams, which this version cannot display — export or print it to PDF again and retry")
-        return
+        xc := parse_xrefs(b)
+        b = reify_pdf(b, xc)
     }
     x := parse_xrefs(b)
     if x.root < 0 {

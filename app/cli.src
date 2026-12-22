@@ -52,7 +52,14 @@ func cmd_info(a) {
     b := read_file_bytes(path)
     compressed := bytes_index(b, bytes("/ObjStm"), 0) >= 0 || pdf_xref_is_stream(b)
     np := 0
-    if compressed == false {
+    if compressed {
+        xc := parse_xrefs(b)
+        rb := reify_pdf(b, xc)
+        if len(rb) >= 100 {
+            x1 := parse_xrefs(rb)
+            if x1.root >= 0 { np = count_pages(rb, x1) }
+        }
+    } else {
         x := parse_xrefs(b)
         if x.root >= 0 { np = count_pages(b, x) }
     }
@@ -60,7 +67,7 @@ func cmd_info(a) {
     out := "{\"ok\":true,\"version\":" + json(VERSION) + ",\"command\":\"info\",\"file\":" + json(path) +
         ",\"bytes\":" + str(file_size(path)) + ",\"sha256\":" + json(file_hash(path)) +
         ",\"pages\":" + str(np) + ",\"compressed\":" + json(compressed) +
-        ",\"has_evidence\":" + json(file_size(evp) >= 0) + ",\"signable\":" + json(compressed == false && np > 0) + "}"
+        ",\"has_evidence\":" + json(file_size(evp) >= 0) + ",\"signable\":" + json(np > 0) + "}"
     println(out)
     exit(0)
 }

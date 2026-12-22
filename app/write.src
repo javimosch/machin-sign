@@ -47,16 +47,24 @@ func sign_pdf(input_path, output_path, page_index, appearance, rx, ry, rw, rh, t
     orig := read_file_bytes(input_path)
     if len(orig) < 100 { return "cannot read " + input_path }
     if bytes_index(orig, bytes("%PDF"), 0) != 0 { return "not a PDF file" }
-    if bytes_index(orig, bytes("/ObjStm"), 0) >= 0 || pdf_xref_is_stream(orig) {
-        return "this PDF uses compressed object streams, which this version cannot sign — export or print it to PDF again and retry"
-    }
     x := parse_xrefs(orig)
     if x.root < 0 { return "no document catalog found — unsupported PDF structure" }
-    cse := obj_span(orig, xref_lookup(x, x.root))
-    span := dict_get(orig, cse[0], "Pages")
+    // compressed PDFs: object lookups run on a reified plaintext rendering of
+    // the same document — positions in rb, never in orig. The incremental
+    // update itself still appends to orig and /Prev points at the original
+    // xref (a plaintext table or a stream object — both valid targets).
+    rb := orig
+    xr := x
+    if bytes_index(orig, bytes("/ObjStm"), 0) >= 0 || pdf_xref_is_stream(orig) {
+        rb = reify_pdf(orig, x)
+        if len(rb) < 100 { return "this PDF could not be decoded — it may use features this version cannot sign" }
+        xr = parse_xrefs(rb)
+    }
+    cse := obj_span(rb, xref_lookup(xr, x.root))
+    span := dict_get(rb, cse[0], "Pages")
     if span[0] < 0 { return "catalog has no /Pages" }
-    pages_root := as_ref(orig, span[0], span[1])
-    page_obj := find_page(orig, x, pages_root, page_index, 0)
+    pages_root := as_ref(rb, span[0], span[1])
+    page_obj := find_page(rb, xr, pages_root, page_index, 0)
     if page_obj < 0 { return "page not found" }
 
     n0 := x.size
@@ -99,24 +107,24 @@ func sign_pdf(input_path, output_path, page_index, appearance, rx, ry, rw, rh, t
     cursor = cursor + len(bytes(annot))
 
     // rewrite the page object: extend or add /Annots
-    pse := obj_span(orig, xref_lookup(x, page_obj))
-    aspan := dict_get(orig, pse[0], "Annots")
+    pse := obj_span(rb, xref_lookup(xr, page_obj))
+    aspan := dict_get(rb, pse[0], "Annots")
     newref := str(annot_num) + " 0 R"
     pstr := ""
     if aspan[0] < 0 {
         // inject right after the opening << — which may not be the first
         // bytes of the object content (leading whitespace is common)
-        dict_at := skip_ws(orig, pse[0])
+        dict_at := skip_ws(rb, pse[0])
         inject := " /Annots [" + newref + "]"
-        pstr = slice_str(orig, pse[0], dict_at + 2) + inject + slice_str(orig, dict_at + 2, pse[1])
+        pstr = slice_str(rb, pse[0], dict_at + 2) + inject + slice_str(rb, dict_at + 2, pse[1])
     } else {
-        vstart := skip_ws(orig, aspan[0])
-        if byte_at(orig, vstart) == 91 {
+        vstart := skip_ws(rb, aspan[0])
+        if byte_at(rb, vstart) == 91 {
             insert_at := aspan[1] - 1
-            pstr = slice_str(orig, pse[0], insert_at) + " " + newref + " " + slice_str(orig, insert_at, pse[1])
+            pstr = slice_str(rb, pse[0], insert_at) + " " + newref + " " + slice_str(rb, insert_at, pse[1])
         } else {
-            oldref := slice_str(orig, aspan[0], aspan[1])
-            pstr = slice_str(orig, pse[0], aspan[0]) + "[" + oldref + " " + newref + "]" + slice_str(orig, aspan[1], pse[1])
+            oldref := slice_str(rb, aspan[0], aspan[1])
+            pstr = slice_str(rb, pse[0], aspan[0]) + "[" + oldref + " " + newref + "]" + slice_str(rb, aspan[1], pse[1])
         }
     }
     o2 := str(page_obj) + " 0 obj" + pstr + "endobj\n"

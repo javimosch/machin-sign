@@ -7,4 +7,6 @@ extern "ftshim" {
     fn ms_char_index(int, int) int
     fn ms_raster(int, int, int, ptr, ptr) int
     fn ms_sha256(ptr, int, ptr)
+    fn ms_img_decode(ptr, int, ptr) ptr
+    fn ms_img_free(ptr)
 }

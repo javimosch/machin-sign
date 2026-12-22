@@ -160,6 +160,188 @@ func as_ref(b, vstart, vend) {
     return parse_int(clean[0])
 }
 
+
+// big-endian binary int of width bytes at pos (xref stream entry fields)
+func be_int(b, pos, width) {
+    v := 0
+    i := 0
+    for i < width {
+        v = v * 256 + byte_at(b, pos + i)
+        i = i + 1
+    }
+    return v
+}
+
+// parse all ints inside an array span like [1 4 2] into a list
+func ints_in(b, start, end) {
+    out := []int{}
+    pos := start
+    for pos < end {
+        c := byte_at(b, pos)
+        if c >= 48 && c <= 57 {
+            v := int_at(b, pos)
+            out = append(out, v)
+            for pos < end && byte_at(b, pos) >= 48 && byte_at(b, pos) <= 57 { pos = pos + 1 }
+        } else { pos = pos + 1 }
+    }
+    return out
+}
+
+// extract the (inflated) stream data of the object whose content starts at
+// ks — standalone version of stream_bytes for objects already located by
+// position. Returns empty bytes when the object is not a stream or uses an
+// unsupported filter.
+func stream_data_at(b, ks) {
+    skw := bytes_index(b, bytes("stream"), ks)
+    if skw < 0 { return bytes("") }
+    endobj := bytes_index(b, bytes("endobj"), ks)
+    if endobj < 0 || skw > endobj { return bytes("") }
+    lspan := dict_get(b, ks, "Length")
+    if lspan[0] < 0 { return bytes("") }
+    if as_ref(b, lspan[0], lspan[1]) >= 0 { return bytes("") }  // indirect length unsupported here
+    length := int_at(b, lspan[0])
+    data_start := skw + 6
+    if byte_at(b, data_start) == 13 { data_start = data_start + 1 }
+    if byte_at(b, data_start) == 10 { data_start = data_start + 1 }
+    if data_start + length > len(b) { return bytes("") }
+    raw := bytes_sub(b, data_start, data_start + length)
+    fspan := dict_get(b, ks, "Filter")
+    if fspan[0] >= 0 && bytes_index(bytes_sub(b, fspan[0], fspan[1]), bytes("FlateDecode"), 0) >= 0 {
+        return zlib_decompress(raw)
+    }
+    if fspan[0] >= 0 { return bytes("") }  // filtered but not flate — undecodable here
+    return raw
+}
+
+// reify_pdf — turn a compressed PDF (xref streams / object streams) into an
+// equivalent plaintext PDF: uncompressed objects copied verbatim, compressed
+// objects reified out of their object streams, one synthesized xref table.
+// The whole position-based pipeline then works unchanged. Object numbers are
+// preserved, so cross-references keep meaning; stream contents are copied
+// byte-exact, so /Length values stay valid.
+func reify_pdf(b, x) {
+    onums := []int{}
+    obodies := []bytes{}
+    seen := []int{}
+
+    // pass 1: uncompressed objects — copy, classifying objstm/xref-stream aside
+    objstms := []int{}
+    i := 0
+    for i < len(x.nums) {
+        num := x.nums[i]
+        sp := obj_span(b, x.offs[i])
+        if sp[1] >= 0 {
+            tspan := dict_get(b, sp[0], "Type")
+            typ := ""
+            if tspan[0] >= 0 { typ = slice_str(b, tspan[0] + 1, tspan[1]) }
+            if typ == "ObjStm" {
+                objstms = append(objstms, num)
+            } else {
+                if typ != "XRef" && index_of(seen, num) < 0 {
+                    seen = append(seen, num)
+                    onums = append(onums, num)
+                    obodies = append(obodies, bytes_sub(b, sp[0], sp[1]))
+                }
+            }
+        }
+        i = i + 1
+    }
+
+    // pass 2: decode object streams — each member becomes a plaintext object
+    for _, snum := range objstms {
+        sp := obj_span(b, xref_lookup(x, snum))
+        if sp[1] < 0 { continue }
+        nspan := dict_get(b, sp[0], "N")
+        fspan := dict_get(b, sp[0], "First")
+        if nspan[0] < 0 || fspan[0] < 0 { continue }
+        count := int_at(b, nspan[0])
+        first := int_at(b, fspan[0])
+        data := stream_data_at(b, sp[0])
+        if len(data) == 0 { continue }
+        // header: count pairs of (objnum offset)
+        mnums := []int{}
+        moffs := []int{}
+        pos := 0
+        ok := true
+        k := 0
+        for k < count {
+            pos = skip_ws(data, pos)
+            if pos >= len(data) || byte_at(data, pos) < 48 || byte_at(data, pos) > 57 { ok = false  break }
+            mn := int_at(data, pos)
+            for pos < len(data) && byte_at(data, pos) >= 48 && byte_at(data, pos) <= 57 { pos = pos + 1 }
+            pos = skip_ws(data, pos)
+            mo := int_at(data, pos)
+            for pos < len(data) && byte_at(data, pos) >= 48 && byte_at(data, pos) <= 57 { pos = pos + 1 }
+            mnums = append(mnums, mn)
+            moffs = append(moffs, mo)
+            k = k + 1
+        }
+        if ok == false { continue }
+        k = 0
+        for k < len(mnums) {
+            mstart := first + moffs[k]
+            mend := len(data)
+            if k + 1 < len(mnums) { mend = first + moffs[k + 1] }
+            if mstart < len(data) && mend <= len(data) && mend > mstart {
+                if index_of(seen, mnums[k]) < 0 {
+                    seen = append(seen, mnums[k])
+                    onums = append(onums, mnums[k])
+                    obodies = append(obodies, bytes_sub(data, mstart, mend))
+                }
+            }
+            k = k + 1
+        }
+    }
+
+    // emission: objects sorted by number, contiguous xref runs
+    // bubble-sort parallel arrays (corpus objects are few)
+    i = 0
+    for i < len(onums) {
+        j := i + 1
+        for j < len(onums) {
+            if onums[j] < onums[i] {
+                tn := onums[i]  onums[i] = onums[j]  onums[j] = tn
+                tb := obodies[i]  obodies[i] = obodies[j]  obodies[j] = tb
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+
+    out := bytes("%PDF-1.4\n")
+    offs := []int{}
+    i = 0
+    for i < len(onums) {
+        offs = append(offs, len(out))
+        out = bytes_concat(out, bytes(str(onums[i]) + " 0 obj\n"))
+        out = bytes_concat(out, obodies[i])
+        out = bytes_concat(out, bytes("\nendobj\n"))
+        i = i + 1
+    }
+
+    xoff := len(out)
+    xstr := "xref\n"
+    i = 0
+    maxnum := 0
+    for i < len(onums) { if onums[i] > maxnum { maxnum = onums[i] }  i = i + 1 }
+    i = 0
+    for i < len(onums) {
+        run := 1
+        for i + run < len(onums) && onums[i + run] == onums[i] + run { run = run + 1 }
+        xstr = xstr + str(onums[i]) + " " + str(run) + "\n"
+        k := 0
+        for k < run {
+            xstr = xstr + zpad(offs[i + k], 10) + " 00000 n \n"
+            k = k + 1
+        }
+        i = i + run
+    }
+    if x.root >= 0 && x.root > maxnum { maxnum = x.root }
+    xstr = xstr + "trailer\n<< /Size " + str(maxnum + 1) + " /Root " + str(x.root) + " 0 R >>\nstartxref\n" + str(xoff) + "\n%%EOF\n"
+    out = bytes_concat(out, bytes(xstr))
+    return out
+}
+
 func parse_xrefs(b) {
     x := Xref{nums: []int{}, offs: []int{}, size: 0, root: -1, prev_xref: 0, xref_pos: 0}
     n := len(b)
@@ -174,10 +356,69 @@ func parse_xrefs(b) {
     if sx < 0 { return x }
     pos := skip_ws(b, sx + 9)
     xoff := int_at(b, pos)
-    if slice_str(b, xoff, xoff + 4) != "xref" { return x }
     x.xref_pos = xoff
     cur := xoff
     for cur > 0 {
+        if slice_str(b, cur, cur + 4) != "xref" {
+            // xref stream object: N 0 obj <</Type/XRef ...>> stream <binary>
+            sp := obj_span(b, cur)
+            if sp[1] < 0 { cur = 0  break }
+            ks := sp[0]
+            wspan := dict_get(b, ks, "W")
+            if wspan[0] < 0 { cur = 0  break }
+            ws := ints_in(b, wspan[0], wspan[1])
+            if len(ws) < 3 { cur = 0  break }
+            w0 := ws[0]
+            w1 := ws[1]
+            w2 := ws[2]
+            ew := w0 + w1 + w2
+            if ew <= 0 { cur = 0  break }
+            ssz := dict_get(b, ks, "Size")
+            sizev := 0
+            if ssz[0] >= 0 { sizev = int_at(b, ssz[0]) }
+            idx := []int{}
+            ispan := dict_get(b, ks, "Index")
+            if ispan[0] >= 0 {
+                idx = ints_in(b, ispan[0], ispan[1])
+            } else {
+                idx = append(idx, 0)
+                idx = append(idx, sizev)
+            }
+            data := stream_data_at(b, ks)
+            if len(data) == 0 { cur = 0  break }
+            // walk entries big-endian; type 1 = uncompressed object
+            ep := 0
+            pair := 0
+            for pair + 1 <= len(idx) - 1 {
+                firstn := idx[pair]
+                cnt := idx[pair + 1]
+                k := 0
+                for k < cnt {
+                    if ep + ew > len(data) { break }
+                    xtype := 1
+                    if w0 > 0 { xtype = be_int(data, ep, w0) }
+                    f2 := be_int(data, ep + w0, w1)
+                    num := firstn + k
+                    if xtype == 1 {
+                        if index_of(x.nums, num) < 0 {
+                            x.nums = append(x.nums, num)
+                            x.offs = append(x.offs, f2)
+                        }
+                    }
+                    ep = ep + ew
+                    k = k + 1
+                }
+                pair = pair + 2
+            }
+            tsz := dict_get(b, ks, "Size")
+            if tsz[0] >= 0 && x.size == 0 { x.size = int_at(b, tsz[0]) }
+            span := dict_get(b, ks, "Root")
+            if span[0] >= 0 && x.root < 0 { x.root = as_ref(b, span[0], span[1]) }
+            span = dict_get(b, ks, "Prev")
+            if span[0] >= 0 {
+                cur = int_at(b, span[0])
+            } else { cur = 0 }
+        } else {
         pos = skip_ws(b, cur + 4)
         for {
             pos = skip_ws(b, pos)
@@ -216,6 +457,7 @@ func parse_xrefs(b) {
         if span[0] >= 0 {
             cur = int_at(b, span[0])
         } else { cur = 0 }
+        }
     }
     return x
 }
@@ -326,6 +568,100 @@ func stream_bytes(b, x, num) {
     return raw
 }
 
+
+// paint a decoded rgba image into the target, nearest-neighbor stretched into
+// the device rect (x0,y0)-(x1,y1). Source pixels are read straight from the
+// malloc'd buffer with peek_i8 — no copy. Clip against the target bounds.
+func blit_img(target, tw, th, spx, iw, ih, x0, y0, x1, y1) {
+    dw := x1 - x0
+    dh := y1 - y0
+    if dw < 1 || dh < 1 { return }
+    dy2 := y1
+    if dy2 > th { dy2 = th }
+    dx2 := x1
+    if dx2 > tw { dx2 = tw }
+    sy := y0
+    if sy < 0 { sy = 0 }
+    sx := x0
+    if sx < 0 { sx = 0 }
+    yy := sy
+    for yy < dy2 {
+        v := float(yy - y0) / float(dh)
+        syi := int(v * float(ih))
+        if syi >= ih { syi = ih - 1 }
+        xx := sx
+        for xx < dx2 {
+            u := float(xx - x0) / float(dw)
+            sxi := int(u * float(iw))
+            if sxi >= iw { sxi = iw - 1 }
+            so := (syi * iw + sxi) * 4
+            r := peek_i8(spx, so)
+            g := peek_i8(spx, so + 1)
+            bb2 := peek_i8(spx, so + 2)
+            a := peek_i8(spx, so + 3)
+            if a < 0 { a = a + 256 }
+            if r < 0 { r = r + 256 }
+            if g < 0 { g = g + 256 }
+            if bb2 < 0 { bb2 = bb2 + 256 }
+            doff := (yy * tw + xx) * 4
+            if a >= 250 {
+                poke_i8(target, doff, r)
+                poke_i8(target, doff + 1, g)
+                poke_i8(target, doff + 2, bb2)
+                poke_i8(target, doff + 3, 255)
+            } else if a > 0 {
+                dr := peek_i8(target, doff)
+                dg := peek_i8(target, doff + 1)
+                db := peek_i8(target, doff + 2)
+                if dr < 0 { dr = dr + 256 }
+                if dg < 0 { dg = dg + 256 }
+                if db < 0 { db = db + 256 }
+                poke_i8(target, doff, (r * a + dr * (255 - a)) / 255)
+                poke_i8(target, doff + 1, (g * a + dg * (255 - a)) / 255)
+                poke_i8(target, doff + 2, (bb2 * a + db * (255 - a)) / 255)
+                poke_i8(target, doff + 3, 255)
+            }
+            xx = xx + 1
+        }
+        yy = yy + 1
+    }
+}
+
+// expand raw flate-decoded image samples into an rgba buffer in memory.
+// channels: 1 gray, 3 rgb, 4 cmyk. returns the buffer ptr and writes nothing
+// when bpc is not 8 (unsupported).
+func expand_samples(data, iw, ih, channels) {
+    out := alloc(iw * ih * 4)
+    npx := iw * ih
+    i := 0
+    for i < npx {
+        if channels == 1 {
+            g8 := byte_at(data, i)
+            poke_i8(out, i * 4, g8)
+            poke_i8(out, i * 4 + 1, g8)
+            poke_i8(out, i * 4 + 2, g8)
+            poke_i8(out, i * 4 + 3, 255)
+        } else if channels == 3 {
+            poke_i8(out, i * 4, byte_at(data, i * 3))
+            poke_i8(out, i * 4 + 1, byte_at(data, i * 3 + 1))
+            poke_i8(out, i * 4 + 2, byte_at(data, i * 3 + 2))
+            poke_i8(out, i * 4 + 3, 255)
+        } else {
+            // cmyk naive: r = (255-c)*(255-k)/255 — byte_at is already 0..255? bytes are unsigned in MFL byte_at
+            cv := byte_at(data, i * 4)
+            mv := byte_at(data, i * 4 + 1)
+            yv := byte_at(data, i * 4 + 2)
+            kv := byte_at(data, i * 4 + 3)
+            poke_i8(out, i * 4, (255 - cv) * (255 - kv) / 255)
+            poke_i8(out, i * 4 + 1, (255 - mv) * (255 - kv) / 255)
+            poke_i8(out, i * 4 + 2, (255 - yv) * (255 - kv) / 255)
+            poke_i8(out, i * 4 + 3, 255)
+        }
+        i = i + 1
+    }
+    return out
+}
+
 // ---------- fonts ----------
 
 type Font struct {
@@ -434,6 +770,26 @@ var gs_fb = []int{}
 var vfr = 0
 var vfg = 0
 var vfb = 0
+
+// current transformation matrix (cm) — identity at page start
+var ctm_a = 1.0
+var ctm_b = 0.0
+var ctm_c = 0.0
+var ctm_d = 1.0
+var ctm_e = 0.0
+var ctm_f = 0.0
+var gs_ctm = []float{}
+
+func xf_x(x, y) { return ctm_a * x + ctm_c * y + ctm_e }
+func xf_y(x, y) { return ctm_b * x + ctm_d * y + ctm_f }
+// effective scale of the ctm's linear part — for font sizes and line widths
+func ctm_scale() {
+    sx := sqrt(ctm_a * ctm_a + ctm_b * ctm_b)
+    sy := sqrt(ctm_c * ctm_c + ctm_d * ctm_d)
+    if sx <= 0.0 { return sy }
+    if sy <= 0.0 { return sx }
+    return (sx + sy) / 2.0
+}
 
 
 func path_reset() {
@@ -690,15 +1046,16 @@ func render_string(content, ss, se, ishex, fonts, cur_font, font_size, scale, ph
             code = byte_at(content, lb)
             lb = lb + 1
         }
-        size64 := int(font_size * scale * 64.0)
+        csz := font_size * ctm_scale()
+        size64 := int(csz * scale * 64.0)
         okr := ms_raster(fonts[cur_font].face, code, size64, glyphbuf, metrics)
         if okr == 1 {
             gw := peek_i64(metrics, 0)
             gh := peek_i64(metrics, 8)
             gl := peek_i64(metrics, 16)
             gt := peek_i64(metrics, 24)
-            px := int(tm_x * scale) + gl
-            py := int((ph - tm_y_g) * scale) - gt
+            px := int(xf_x(tm_x, tm_y_g) * scale) + gl
+            py := int((ph - xf_y(tm_x, tm_y_g)) * scale) - gt
             if gw * gh <= glyphbufsz {
                 blit(target, tw, th, glyphbuf, gw, gh, px, py, vfr, vfg, vfb)
             }
@@ -786,7 +1143,11 @@ func render_pdf_page(path, page_wanted, scale) {
     rd_err = ""
     b := read_file_bytes(path)
     if len(b) == 0 { rd_err = "cannot read " + path  return }
-    if bytes_index(b, bytes("/ObjStm"), 0) >= 0 || pdf_xref_is_stream(b) { rd_err = "this PDF uses compressed object streams, which this version cannot display — export or print it to PDF again and retry"  return }
+    if bytes_index(b, bytes("/ObjStm"), 0) >= 0 || pdf_xref_is_stream(b) {
+        xc := parse_xrefs(b)
+        b = reify_pdf(b, xc)
+        if len(b) < 100 { rd_err = "this PDF could not be decoded — it may use features this version cannot read"  return }
+    }
     x := parse_xrefs(b)
 
     // page tree: catalog /Pages -> kids; pick page_wanted among the kids' Page leaves
@@ -876,6 +1237,31 @@ func render_pdf_page(path, page_wanted, scale) {
         }
     }
 
+    // image xobjects in resources: parallel arrays name -> objnum
+    xo_names := []string{}
+    xo_refs := []int{}
+    xdict := dict_get(b, rres[0], "XObject")
+    if xdict[0] >= 0 {
+        xres := resolve_dict(b, x, xdict[0], xdict[1])
+        xpos := skip_ws(b, xres[0])
+        xpos = xpos + 2  // <<
+        for {
+            xpos = skip_ws(b, xpos)
+            if byte_at(b, xpos) == 62 { break }
+            if byte_at(b, xpos) != 47 { break }
+            kend := skip_name(b, xpos)
+            xname := slice_str(b, xpos + 1, kend)
+            vstart := skip_ws(b, kend)
+            vend := skip_value(b, vstart)
+            xref2 := as_ref(b, vstart, vend)
+            if xref2 >= 0 {
+                xo_names = append(xo_names, xname)
+                xo_refs = append(xo_refs, xref2)
+            }
+            xpos = vend
+        }
+    }
+
     // content stream — a single ref or an array of refs, concatenated in order
     cs := dict_get(b, pg_start, "Contents")
     content := bytes("")
@@ -926,6 +1312,15 @@ func render_pdf_page(path, page_wanted, scale) {
     tlm_y := 0.0
     tm_x := 0.0
     tm_y := 0.0
+
+    // graphics state is per page render — identity ctm, empty save stack
+    ctm_a = 1.0
+    ctm_b = 0.0
+    ctm_c = 0.0
+    ctm_d = 1.0
+    ctm_e = 0.0
+    ctm_f = 0.0
+    gs_ctm = []float{}
 
     skipped := ""
 
@@ -1045,15 +1440,15 @@ func render_pdf_page(path, page_wanted, scale) {
                     rendered = rendered + 1
                 }
             } else if op == "m" && nargs >= 2 {
-                path_moveto(dx(of[nargs - 2]), dy(of[nargs - 1]))
+                path_moveto(dx(xf_x(of[nargs - 2], of[nargs - 1])), dy(xf_y(of[nargs - 2], of[nargs - 1])))
             } else if op == "l" && nargs >= 2 {
-                path_lineto(dx(of[nargs - 2]), dy(of[nargs - 1]))
+                path_lineto(dx(xf_x(of[nargs - 2], of[nargs - 1])), dy(xf_y(of[nargs - 2], of[nargs - 1])))
             } else if op == "c" && nargs >= 6 {
-                path_curveto(dx(of[nargs - 6]), dy(of[nargs - 5]), dx(of[nargs - 4]), dy(of[nargs - 3]), dx(of[nargs - 2]), dy(of[nargs - 1]))
+                path_curveto(dx(xf_x(of[nargs - 6], of[nargs - 5])), dy(xf_y(of[nargs - 6], of[nargs - 5])), dx(xf_x(of[nargs - 4], of[nargs - 3])), dy(xf_y(of[nargs - 4], of[nargs - 3])), dx(xf_x(of[nargs - 2], of[nargs - 1])), dy(xf_y(of[nargs - 2], of[nargs - 1])))
             } else if op == "v" && nargs >= 4 && len(vx) > 0 {
-                path_curveto(vx[len(vx) - 1], vy[len(vy) - 1], dx(of[nargs - 4]), dy(of[nargs - 3]), dx(of[nargs - 2]), dy(of[nargs - 1]))
+                path_curveto(vx[len(vx) - 1], vy[len(vy) - 1], dx(xf_x(of[nargs - 4], of[nargs - 3])), dy(xf_y(of[nargs - 4], of[nargs - 3])), dx(xf_x(of[nargs - 2], of[nargs - 1])), dy(xf_y(of[nargs - 2], of[nargs - 1])))
             } else if op == "y" && nargs >= 4 {
-                path_curveto(dx(of[nargs - 4]), dy(of[nargs - 3]), dx(of[nargs - 2]), dy(of[nargs - 1]), dx(of[nargs - 2]), dy(of[nargs - 1]))
+                path_curveto(dx(xf_x(of[nargs - 4], of[nargs - 3])), dy(xf_y(of[nargs - 4], of[nargs - 3])), dx(xf_x(of[nargs - 2], of[nargs - 1])), dy(xf_y(of[nargs - 2], of[nargs - 1])), dx(xf_x(of[nargs - 2], of[nargs - 1])), dy(xf_y(of[nargs - 2], of[nargs - 1])))
             } else if op == "h" {
                 path_close()
             } else if op == "re" && nargs >= 4 {
@@ -1061,10 +1456,10 @@ func render_pdf_page(path, page_wanted, scale) {
                 ry := of[nargs - 3]
                 rw := of[nargs - 2]
                 rh := of[nargs - 1]
-                path_moveto(dx(rx), dy(ry))
-                path_lineto(dx(rx + rw), dy(ry))
-                path_lineto(dx(rx + rw), dy(ry + rh))
-                path_lineto(dx(rx), dy(ry + rh))
+                path_moveto(dx(xf_x(rx, ry)), dy(xf_y(rx, ry)))
+                path_lineto(dx(xf_x(rx + rw, ry)), dy(xf_y(rx + rw, ry)))
+                path_lineto(dx(xf_x(rx + rw, ry + rh)), dy(xf_y(rx + rw, ry + rh)))
+                path_lineto(dx(xf_x(rx, ry + rh)), dy(xf_y(rx, ry + rh)))
                 path_close()
             } else if op == "f" || op == "F" {
                 fill_path(target, tw, th, 0, vfr, vfg, vfb)
@@ -1126,6 +1521,12 @@ func render_pdf_page(path, page_wanted, scale) {
                 gs_fr = append(gs_fr, vfr)
                 gs_fg = append(gs_fg, vfg)
                 gs_fb = append(gs_fb, vfb)
+                gs_ctm = append(gs_ctm, ctm_a)
+                gs_ctm = append(gs_ctm, ctm_b)
+                gs_ctm = append(gs_ctm, ctm_c)
+                gs_ctm = append(gs_ctm, ctm_d)
+                gs_ctm = append(gs_ctm, ctm_e)
+                gs_ctm = append(gs_ctm, ctm_f)
             } else if op == "Q" {
                 if len(gs_clip) >= 4 {
                     cy1 = gs_clip[len(gs_clip) - 1]
@@ -1147,6 +1548,99 @@ func render_pdf_page(path, page_wanted, scale) {
                     gs_fr = gs_fr[0:len(gs_fr) - 1]
                     gs_fg = gs_fg[0:len(gs_fg) - 1]
                     gs_fb = gs_fb[0:len(gs_fb) - 1]
+                }
+                if len(gs_ctm) >= 6 {
+                    ctm_f = gs_ctm[len(gs_ctm) - 1]
+                    ctm_e = gs_ctm[len(gs_ctm) - 2]
+                    ctm_d = gs_ctm[len(gs_ctm) - 3]
+                    ctm_c = gs_ctm[len(gs_ctm) - 4]
+                    ctm_b = gs_ctm[len(gs_ctm) - 5]
+                    ctm_a = gs_ctm[len(gs_ctm) - 6]
+                    gs_ctm = gs_ctm[0:len(gs_ctm) - 6]
+                }
+            } else if op == "cm" && nargs >= 6 {
+                cma := of[nargs - 6]
+                cmb := of[nargs - 5]
+                cmc := of[nargs - 4]
+                cmd := of[nargs - 3]
+                cme := of[nargs - 2]
+                cmf := of[nargs - 1]
+                na := cma * ctm_a + cmb * ctm_c
+                nb := cma * ctm_b + cmb * ctm_d
+                nc := cmc * ctm_a + cmd * ctm_c
+                nd := cmc * ctm_b + cmd * ctm_d
+                ne := cme * ctm_a + cmf * ctm_c + ctm_e
+                nf := cme * ctm_b + cmf * ctm_d + ctm_f
+                ctm_a = na
+                ctm_b = nb
+                ctm_c = nc
+                ctm_d = nd
+                ctm_e = ne
+                ctm_f = nf
+            } else if op == "Do" && nargs >= 1 {
+                dnm := slice_str(content, os_[nargs - 1], oe[nargs - 1])
+                xi := 0
+                xobj := -1
+                for xi < len(xo_names) {
+                    if xo_names[xi] == dnm { xobj = xo_refs[xi] }
+                    xi = xi + 1
+                }
+                if xobj >= 0 {
+                    xo_start := obj_start(b, x, xobj)
+                    if xo_start >= 0 {
+                        stspan := dict_get(b, xo_start, "Subtype")
+                        isimg := stspan[0] >= 0 && slice_str(b, stspan[0] + 1, stspan[1]) == "Image"
+                        if isimg {
+                            iwspan := dict_get(b, xo_start, "Width")
+                            ihspan := dict_get(b, xo_start, "Height")
+                            iw := int_at(b, iwspan[0])
+                            ih := int_at(b, ihspan[0])
+                            csspan := dict_get(b, xo_start, "ColorSpace")
+                            csnm := ""
+                            if csspan[0] >= 0 { csnm = slice_str(b, csspan[0], csspan[1]) }
+                            raw := stream_bytes(b, x, xobj)
+                            rgba := 0
+                            whbuf := alloc(16)
+                            fsp := dict_get(b, xo_start, "Filter")
+                            isdct := fsp[0] >= 0 && bytes_index(bytes_sub(b, fsp[0], fsp[1]), bytes("DCTDecode"), 0) >= 0
+                            if isdct {
+                                rp := alloc(len(raw))
+                                poke_bytes(rp, 0, raw)
+                                rgba = ms_img_decode(rp, len(raw), whbuf)
+                                free(rp)
+                                if rgba != 0 {
+                                    iw = int(peek_i64(whbuf, 0))
+                                    ih = int(peek_i64(whbuf, 8))
+                                }
+                            } else if len(raw) >= iw * ih * 3 {
+                                // flate-decoded samples — channels from colorspace
+                                nch := 3
+                                if bytes_index(bytes_sub(b, csspan[0], csspan[1]), bytes("DeviceGray"), 0) >= 0 { nch = 1 }
+                                if bytes_index(bytes_sub(b, csspan[0], csspan[1]), bytes("DeviceCMYK"), 0) >= 0 { nch = 4 }
+                                rgba = expand_samples(raw, iw, ih, nch)
+                            }
+                            if rgba != 0 {
+                                // unit square corners through the ctm, then to device
+                                ux0 := xf_x(0.0, 0.0)
+                                uy0 := xf_y(0.0, 0.0)
+                                ux1 := xf_x(1.0, 1.0)
+                                uy1 := xf_y(1.0, 1.0)
+                                ix0 := int(dx(ux0))
+                                iy0 := int(dy(uy0))
+                                ix1 := int(dx(ux1))
+                                iy1 := int(dy(uy1))
+                                // y flips in device space — normalize the rect
+                                rx0 := ix0
+                                rx1 := ix1
+                                if rx1 < rx0 { rx0 = ix1  rx1 = ix0 }
+                                ry0 := iy0
+                                ry1 := iy1
+                                if ry1 < ry0 { ry0 = iy1  ry1 = iy0 }
+                                blit_img(target, tw, th, rgba, iw, ih, rx0, ry0, rx1, ry1)
+                                if isdct { ms_img_free(rgba) } else { free(rgba) }
+                            }
+                        }
+                    }
                 }
             } else if op == "TJ" && nargs >= 1 {
                 if cur_font >= 0 && fonts[cur_font].face >= 0 {

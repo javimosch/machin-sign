@@ -131,3 +131,26 @@ void ms_sha256(const void *data, int len, void *out) {
         o[i*4+2] = (uint8_t)(c.h[i] >> 8); o[i*4+3] = (uint8_t)c.h[i];
     }
 }
+
+// ---- image decoding (stb_image, vendored) ----
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_NO_PSD
+#define STBI_NO_TGA
+#define STBI_NO_HDR
+#define STBI_NO_PIC
+#define STBI_NO_PNM
+#include "stb_image.h"
+
+// decode a compressed image buffer (jpeg/png) to 8-bit RGBA.
+// wh (int64[2]) receives width, height. returns malloc'd rgba pixels
+// (w*h*4 bytes, caller frees) or NULL when the data is not a decodable image.
+void* ms_img_decode(const void* data, int64_t len, int64_t* wh) {
+    int w = 0, h = 0, n = 0;
+    unsigned char* px = stbi_load_from_memory((const stbi_uc*)data, (int)len, &w, &h, &n, 4);
+    if (!px) return 0;
+    wh[0] = w; wh[1] = h;
+    return px;
+}
+
+// free a buffer returned by ms_img_decode
+void ms_img_free(void* p) { if (p) stbi_image_free(p); }

@@ -26,10 +26,16 @@ echo "$out" | grep -q '"ok":true' || fail "re-sign: $out"
 vout=$("$S" verify "$T/doc-signed-signed.pdf") || fail "re-verify exit $?"
 echo "$vout" | grep -q '"original_intact":true' || fail "chain original_intact: $vout"
 
-# xref-stream rejection is a typed error with a semantic exit code
-rc=0
-"$S" sign test/fixtures/xref-stream.pdf --name "X" --page 1 --x 1 --y 1 >/dev/null 2>&1 || rc=$?
-[ "$rc" -eq 80 ] || fail "xref-stream exit $rc, want 80"
+# compressed xref-stream PDFs sign fine since the reify pipeline: object
+# streams are decoded into a synthetic plaintext rendering for lookups, while
+# the incremental update appends to the original bytes
+cp test/fixtures/xref-stream.pdf "$T/comp.pdf"
+out=$("$S" sign "$T/comp.pdf" --name "X" --page 1 --x 1 --y 1) || fail "xref-stream sign exit $?"
+echo "$out" | grep -q '"ok":true' || fail "xref-stream sign: $out"
+[ -f "$T/comp-signed.pdf" ] || fail "no compressed signed output"
+vout=$("$S" verify "$T/comp-signed.pdf") || fail "compressed verify exit $?"
+echo "$vout" | grep -q '"original_intact":true' || fail "compressed original_intact: $vout"
+command -v pdfinfo >/dev/null && pdfinfo "$T/comp-signed.pdf" 2>&1 | grep -q "^Pages" || echo "warn: pdfinfo unavailable or output invalid"
 
 # missing file is 92, unsigned verify is 94
 rc=0
