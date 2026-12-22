@@ -1240,7 +1240,7 @@ func render_string(content, ss, se, ishex, fonts, cur_font, font_size, scale, ph
             }
             if code < 0 { continue }
         }
-        csz := font_size * ctm_scale()
+        csz := font_size * ctm_scale() * tm_sz
         size64 := int(csz * scale * 64.0)
         okr := 0
         // difference-encoded fonts: code -> glyph name -> glyph index, no charmap
@@ -1301,7 +1301,8 @@ func render_string(content, ss, se, ishex, fonts, cur_font, font_size, scale, ph
             }
         }
         if adv == 0.0 && ftadv > 0.0 { adv = ftadv }
-        tm_x = tm_x + adv
+        tm_x = tm_x + adv * tm_ax
+        tm_y_g = tm_y_g + adv * tm_ay
     }
     return tm_x
 }
@@ -1338,6 +1339,9 @@ func render_tj_array(content, start, end, fonts, cur_font, font_size, scale, ph,
 
 var tm_x_g = 0.0
 var tm_y_g = 0.0
+var tm_ax = 1.0   // text-matrix linear part — advances and Td ride it
+var tm_ay = 0.0
+var tm_sz = 1.0   // horizontal scale of the text matrix, for font sizing
 
 func hexval(c) {
     if c >= 48 && c <= 57 { return c - 48 }
@@ -1480,12 +1484,14 @@ func render_pdf_page(path, page_wanted, scale) {
                 dw := 1000
                 if is_type0 == 1 {
                     dfspan := dict_get(b, fo_start, "DescendantFonts")
-                    dfref := as_ref(b, dfspan[0], dfspan[1])
-                    if dfref >= 0 {
-                        // descendant array object: [ n 0 R ] — first ref inside
-                        dfo := obj_bytes(b, x, dfref)
+                    cidref := -1
+                    if dfspan[0] >= 0 {
+                        // descendant array — inline [ n 0 R ] or indirect. scan the
+                        // raw span for the first n 0 R reference either way
+                        dfo := bytes_sub(b, dfspan[0], dfspan[1])
+                        dfref := as_ref(b, dfspan[0], dfspan[1])
+                        if dfref >= 0 { dfo = obj_bytes(b, x, dfref) }
                         scan := 0
-                        cidref := -1
                         for scan < len(dfo) - 3 {
                             if byte_at(dfo, scan) >= 48 && byte_at(dfo, scan) <= 57 {
                                 num := int_at(dfo, scan)
@@ -1615,7 +1621,7 @@ func render_pdf_page(path, page_wanted, scale) {
                 }
                 fnt := Font{name: fname, first: fc, widths: widths, face: face, enc: enc, type0: is_type0, wcid: wcid, ww: ww, dw: dw}
                 fonts = append(fonts, fnt)
-                ign_f := write(2, "font " + fname + " face=" + str(face) + "\n")
+                ign_f := write(2, "font " + fname + " face=" + str(face) + " t0=" + str(is_type0) + " emb=" + str(len(fbytes)) + "\n")
             }
             pos = vend
         }
@@ -1697,6 +1703,10 @@ func render_pdf_page(path, page_wanted, scale) {
     tlm_y := 0.0
     tm_x := 0.0
     tm_y := 0.0
+    tma := 1.0
+    tmb := 0.0
+    tmc := 0.0
+    tmd := 1.0
 
     // graphics state is per page render — identity ctm, empty save stack
     ctm_a = 1.0
@@ -1788,6 +1798,13 @@ func render_pdf_page(path, page_wanted, scale) {
                 tlm_y = 0.0
                 tm_x = 0.0
                 tm_y = 0.0
+                tma = 1.0
+                tmb = 0.0
+                tmc = 0.0
+                tmd = 1.0
+                tm_ax = 1.0
+                tm_ay = 0.0
+                tm_sz = 1.0
             } else if op == "ET" {
                 // nothing
             } else if op == "Tf" && nargs >= 2 {
@@ -1801,27 +1818,42 @@ func render_pdf_page(path, page_wanted, scale) {
                 }
                 font_size = size
             } else if op == "Td" && nargs >= 2 {
-                tlm_x = tlm_x + of[nargs - 2]
-                tlm_y = tlm_y + of[nargs - 1]
+                ux := of[nargs - 2] * tma + of[nargs - 1] * tmc
+                uy := of[nargs - 2] * tmb + of[nargs - 1] * tmd
+                tlm_x = tlm_x + ux
+                tlm_y = tlm_y + uy
                 tm_x = tlm_x
                 tm_y = tlm_y
             } else if op == "TD" && nargs >= 2 {
                 leading = 0.0 - of[nargs - 1]
-                tlm_x = tlm_x + of[nargs - 2]
-                tlm_y = tlm_y + of[nargs - 1]
+                ux := of[nargs - 2] * tma + of[nargs - 1] * tmc
+                uy := of[nargs - 2] * tmb + of[nargs - 1] * tmd
+                tlm_x = tlm_x + ux
+                tlm_y = tlm_y + uy
                 tm_x = tlm_x
                 tm_y = tlm_y
             } else if op == "TL" && nargs >= 1 {
                 leading = of[nargs - 1]
             } else if op == "T*" {
-                tlm_y = tlm_y - leading
+                ux := (0.0 - leading) * tmc
+                uy := (0.0 - leading) * tmd
+                tlm_x = tlm_x + ux
+                tlm_y = tlm_y + uy
                 tm_x = tlm_x
                 tm_y = tlm_y
             } else if op == "Tm" && nargs >= 6 {
+                tma = of[nargs - 6]
+                tmb = of[nargs - 5]
+                tmc = of[nargs - 4]
+                tmd = of[nargs - 3]
                 tm_x = of[nargs - 2]
                 tm_y = of[nargs - 1]
                 tlm_x = tm_x
                 tlm_y = tm_y
+                tm_ax = tma
+                tm_ay = tmb
+                tm_sz = sqrt(tma * tma + tmb * tmb)
+                if tm_sz < 0.001 { tm_sz = 1.0 }
             } else if op == "rg" && nargs >= 3 {
                 vfr = int(of[nargs - 3] * 255.0)
                 vfg = int(of[nargs - 2] * 255.0)
