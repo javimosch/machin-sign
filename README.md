@@ -28,9 +28,13 @@ the CLI signs typed signatures.
 
 ## Honest limits
 
-- PDFs with compressed object streams (xref streams) cannot be read yet —
-  export or print them to PDF again first. The app says so rather than
-  guessing.
+- The preview renderer covers the common cases — compressed object/xref
+  streams, embedded TrueType fonts (Type1 and CID/Type0), base-14 fonts
+  via system fallbacks, jpeg/flate images, clip rectangles — but it is not
+  a full PDF renderer. Known gaps: CIDToGIDMap streams, ICC color
+  correction, patterns, transparency groups. Where it differs from a real
+  renderer, the signed copy is still correct: signing never depends on the
+  preview.
 - A simple electronic signature proves intent and integrity, not identity.
   This is not a qualified (QES) signature.
 
