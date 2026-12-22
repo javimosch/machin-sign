@@ -331,7 +331,7 @@ func home_view() {
 // the page chrome: where the page sits on screen this frame
 func page_origin() (ox, oy) {
     ox = (mdk_win_w() - float(state_int("rw", 1))) / 2.0
-    oy = 56.0
+    oy = 56.0 - state_f("docscroll", 0.0)
     return ox, oy
 }
 
@@ -494,17 +494,35 @@ func doc_view() {
         return
     }
 
-    // the page itself, immediate-mode
-    ox, oy := page_origin()
+    // vertical scroll: the page is fit-width and can be taller than the window.
+    // wheel scrolls; the offset resets when the page changes.
     rw := float(state_int("rw", 1))
     rh := float(state_int("rh", 1))
+    if state_int("docpage", -1) != state_int("page", 0) {
+        set_int("docpage", state_int("page", 0))
+        set_f("docscroll", 0.0)
+    }
+    viewh := mdk_win_h() - 56.0 - 26.0
+    maxs := rh + 24.0 - viewh
+    if maxs < 0.0 { maxs = 0.0 }
+    sc := state_f("docscroll", 0.0)
+    if mdk_mouse_y() > 56.0 {
+        sc = sc - mdk_wheel() * 48.0
+    }
+    if sc < 0.0 { sc = 0.0 }
+    if sc > maxs { sc = maxs }
+    if sc != state_f("docscroll", 0.0) { set_f("docscroll", sc) }
+
+    // the page itself, immediate-mode, clipped below the toolbar
+    ox, oy := page_origin()
+    mdk_clip_push(0.0, 56.0, mdk_win_w(), viewh)
     mdk_rect(ox - 1.0, oy - 1.0, rw + 2.0, rh + 2.0, 0x00000044, 4.0, 0.0, 0)
     mdk_image(0, ox, oy, rw, rh, 0xFFFFFFFF)
 
     // placement interaction
     mx := mdk_mouse_x()
     my := mdk_mouse_y()
-    on_page := mx >= ox && mx < ox + rw && my >= oy && my < oy + rh
+    on_page := mx >= ox && mx < ox + rw && my >= oy && my < oy + rh && my > 56.0 && my < mdk_win_h() - 26.0
 
     if state_int("armed", 0) == 1 && on_page {
         mdk_cursor(2)
@@ -572,6 +590,7 @@ func doc_view() {
             mdk_text(mdk_str("drag to move"), sx0w + 8.0, sy0w - 19.0, 11.0, 0xD8D8E2FF, 0, 0.0)
         }
     }
+    mdk_clip_pop()
 
     ensure_sig_image()
 
@@ -1122,7 +1141,7 @@ func view() {
     if m == "error" { error_view() } } } } }
     if g_testing == 1 {
         set_int("frameno", state_int("frameno", 0) + 1)
-        line := "f" + str(state_int("frameno", 0)) + " focus [" + mdk_get_str("_focus", "") + "] typenm [" + state_str("typenm", "") + "] mx " + str(int(mdk_mouse_x())) + " " + str(int(mdk_mouse_y())) + " px " + str(int(mdk_press_x())) + " " + str(int(mdk_press_y())) + " rel " + str(mdk_mouse_released()) + " down " + str(mdk_mouse_down()) + " armed " + str(state_int("armed", 0)) + " placed " + str(state_int("placed", 0)) + " form " + state_str("sigform", "-") + " modal " + state_str("modal", "-") + " uv " + str(state_int("undo_valid", 0)) + " ctrl " + str(ctrl()) + "\n"
+        line := "f" + str(state_int("frameno", 0)) + " focus [" + mdk_get_str("_focus", "") + "] typenm [" + state_str("typenm", "") + "] mx " + str(int(mdk_mouse_x())) + " " + str(int(mdk_mouse_y())) + " px " + str(int(mdk_press_x())) + " " + str(int(mdk_press_y())) + " rel " + str(mdk_mouse_released()) + " down " + str(mdk_mouse_down()) + " armed " + str(state_int("armed", 0)) + " placed " + str(state_int("placed", 0)) + " form " + state_str("sigform", "-") + " modal " + state_str("modal", "-") + " uv " + str(state_int("undo_valid", 0)) + " ctrl " + str(ctrl()) + " wh " + str(mdk_wheel()) + " sc " + str(state_f("docscroll", 0.0)) + " scr " + state_str("screen", "-") + " rnd " + str(state_int("rendered", 0)) + "\n"
         set_str("focuslog", state_str("focuslog", "") + line)  x := write_file("/tmp/sign-focus.txt", state_str("focuslog", ""))
         x2 := write_file("/tmp/sign-spots.txt", g_spots)  g_spots = ""
     }
