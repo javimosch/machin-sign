@@ -132,6 +132,35 @@ void ms_sha256(const void *data, int len, void *out) {
     }
 }
 
+
+// glyph index for a glyph name (Type1 difference encodings) — 0 when missing.
+// name is a NUL-terminated ascii string in a caller-owned buffer.
+int64_t ms_name_index(int64_t fi, const void* name) {
+    if (fi < 0 || fi >= g_nfaces) return 0;
+    return (int64_t)FT_Get_Name_Index(g_faces[fi], (const FT_String*)name);
+}
+
+// rasterize one glyph BY INDEX at size64 — same contract as ms_raster but
+// skips the charmap, for fonts whose encoding is a PDF difference table.
+int64_t ms_raster_gid(int64_t fi, int64_t gid, int64_t size64, uint8_t* buf, int64_t* metrics) {
+    if (fi < 0 || fi >= g_nfaces) return 0;
+    FT_Face f = g_faces[fi];
+    if (FT_Set_Char_Size(f, 0, (FT_F26Dot6)size64, 72, 72)) return 0;
+    if (!gid) return 0;
+    if (FT_Load_Glyph(f, (FT_UInt)gid, FT_LOAD_DEFAULT)) return 0;
+    if (FT_Render_Glyph(f->glyph, FT_RENDER_MODE_NORMAL)) return 0;
+    FT_GlyphSlot g = f->glyph;
+    int w = (int)g->bitmap.width, h = (int)g->bitmap.rows;
+    metrics[0] = w; metrics[1] = h;
+    metrics[2] = g->bitmap_left; metrics[3] = g->bitmap_top;
+    for (int y = 0; y < h; y++) {
+        const uint8_t* src = g->bitmap.buffer + (size_t)y * (size_t)(g->bitmap.pitch < 0 ? -g->bitmap.pitch : g->bitmap.pitch);
+        if (w * h <= 0) break;
+        memcpy(buf + (size_t)y * (size_t)w, src, (size_t)w);
+    }
+    return 1;
+}
+
 // ---- image decoding (stb_image, vendored) ----
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_NO_PSD

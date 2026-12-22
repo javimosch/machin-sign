@@ -669,6 +669,34 @@ type Font struct {
     first int
     widths []int
     face int      // freetype handle index, -1 until loaded
+    enc []string   // per-code glyph names from /Encoding/Differences, "" = unmapped
+}
+
+// parse a /Differences array body into a 256-entry glyph-name table.
+// numbers reset the running code counter, /names fill consecutive slots.
+func parse_differences(body) {
+    enc := []string{}
+    i := 0
+    for i < 256 { enc = append(enc, "")  i = i + 1 }
+    pos := 0
+    n := len(body)
+    code := 0
+    for pos < n {
+        c := byte_at(body, pos)
+        if c >= 48 && c <= 57 {
+            code = int_at(body, pos)
+            for pos < n && byte_at(body, pos) >= 48 && byte_at(body, pos) <= 57 { pos = pos + 1 }
+        } else if c == 47 {
+            e := pos + 1
+            for e < n && !is_ws(byte_at(body, e)) && !is_delim(byte_at(body, e)) { e = e + 1 }
+            if code >= 0 && code < 256 {
+                enc[code] = slice_str(body, pos + 1, e)
+            }
+            code = code + 1
+            pos = e
+        } else { pos = pos + 1 }
+    }
+    return enc
 }
 
 // parse a /Widths array [600 600 ...] into ints
@@ -1048,7 +1076,21 @@ func render_string(content, ss, se, ishex, fonts, cur_font, font_size, scale, ph
         }
         csz := font_size * ctm_scale()
         size64 := int(csz * scale * 64.0)
-        okr := ms_raster(fonts[cur_font].face, code, size64, glyphbuf, metrics)
+        okr := 0
+        // difference-encoded fonts: code -> glyph name -> glyph index, no charmap
+        if len(fonts[cur_font].enc) > 0 && code >= 0 && code < 256 && fonts[cur_font].enc[code] != "" {
+            gn := fonts[cur_font].enc[code]
+            nb := alloc(len(gn) + 1)
+            poke_bytes(nb, 0, bytes(gn))
+            poke_i8(nb, len(gn), 0)
+            gid := ms_name_index(fonts[cur_font].face, nb)
+            free(nb)
+            if gid > 0 {
+                okr = ms_raster_gid(fonts[cur_font].face, gid, size64, glyphbuf, metrics)
+            }
+        } else {
+            okr = ms_raster(fonts[cur_font].face, code, size64, glyphbuf, metrics)
+        }
         if okr == 1 {
             gw := peek_i64(metrics, 0)
             gh := peek_i64(metrics, 8)
@@ -1212,7 +1254,25 @@ func render_pdf_page(path, page_wanted, scale) {
                 fo_start := obj_start(b, x, fref)
                 fc := int_at(b, dict_get(b, fo_start, "FirstChar")[0])
                 wspan := dict_get(b, fo_start, "Widths")
-                widths := parse_widths(b, wspan[0], wspan[1])
+                // /Widths is often indirect (99 0 R) — resolve to the array object
+                wref := as_ref(b, wspan[0], wspan[1])
+                widths := []int{}
+                if wref >= 0 {
+                    // indirect array object — parse ints out of its bytes
+                    wo := obj_bytes(b, x, wref)
+                    wscan := 0
+                    for wscan < len(wo) && byte_at(wo, wscan) != 91 { wscan = wscan + 1 }
+                    wscan = wscan + 1
+                    for wscan < len(wo) && byte_at(wo, wscan) != 93 {
+                        c2 := byte_at(wo, wscan)
+                        if (c2 >= 48 && c2 <= 57) || c2 == 45 {
+                            widths = append(widths, int_at(wo, wscan))
+                            for wscan < len(wo) && ((byte_at(wo, wscan) >= 48 && byte_at(wo, wscan) <= 57) || byte_at(wo, wscan) == 45) { wscan = wscan + 1 }
+                        } else { wscan = wscan + 1 }
+                    }
+                } else {
+                    widths = parse_widths(b, wspan[0], wspan[1])
+                }
                 // font file: FontDescriptor -> FontFile2
                 fdspan := dict_get(b, fo_start, "FontDescriptor")
                 fdref := as_ref(b, fdspan[0], fdspan[1])
@@ -1229,7 +1289,22 @@ func render_pdf_page(path, page_wanted, scale) {
                     poke_bytes(p, 0, fbytes)
                     face = ms_face_new(p, len(fbytes))
                 }
-                fnt := Font{name: fname, first: fc, widths: widths, face: face}
+                enc := []string{}
+                espan := dict_get(b, fo_start, "Encoding")
+                if espan[0] >= 0 {
+                    eref := as_ref(b, espan[0], espan[1])
+                    edata := bytes("")
+                    if eref >= 0 {
+                        edata = obj_bytes(b, x, eref)
+                    } else {
+                        edata = bytes_sub(b, espan[0], espan[1])
+                    }
+                    di := bytes_index(edata, bytes("/Differences"), 0)
+                    if di >= 0 {
+                        enc = parse_differences(bytes_sub(edata, di + 12, len(edata)))
+                    }
+                }
+                fnt := Font{name: fname, first: fc, widths: widths, face: face, enc: enc}
                 fonts = append(fonts, fnt)
                 ign_f := write(2, "font " + fname + " face=" + str(face) + "\n")
             }
