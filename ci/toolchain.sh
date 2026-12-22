@@ -4,7 +4,7 @@
 # extern-link threading (both in master since b76a12b). Usage:
 #   ci/toolchain.sh <dir>   (needs Go and git)
 set -euo pipefail
-MACHIN_REV=dfca17332f15d495073f77f4a1b61fc0aa21fd6d
+MACHIN_REV=e474a0e1cc0654df6e6d343f159f9fc79f2e6673
 DESKTOP_REV=b76a12b9f0ec08f849894e073b4252ae59d4f7cf
 dir="$(mkdir -p "${1:?usage: ci/toolchain.sh <dir>}" && cd "$1" && pwd)"
 fetch() { # repo rev target
