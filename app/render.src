@@ -206,11 +206,88 @@ func stream_data_at(b, ks) {
     if data_start + length > len(b) { return bytes("") }
     raw := bytes_sub(b, data_start, data_start + length)
     fspan := dict_get(b, ks, "Filter")
-    if fspan[0] >= 0 && bytes_index(bytes_sub(b, fspan[0], fspan[1]), bytes("FlateDecode"), 0) >= 0 {
-        return zlib_decompress(raw)
+    if fspan[0] >= 0 {
+        return apply_filters(raw, bytes_sub(b, fspan[0], fspan[1]))
     }
-    if fspan[0] >= 0 { return bytes("") }  // filtered but not flate — undecodable here
     return raw
+}
+
+
+// ascii85 decode into a freshly allocated buffer; returns the decoded bytes.
+// 5 chars (33..117) -> 4 bytes big-endian, z = zero group, ends at ~> or EOF.
+func ascii85_decode(data) {
+    cap := len(data) / 5 * 4 + 8
+    buf := alloc(cap)
+    outlen := 0
+    acc := 0
+    cnt := 0
+    i := 0
+    n := len(data)
+    for i < n {
+        c := byte_at(data, i)
+        i = i + 1
+        if c == 32 || c == 10 || c == 13 || c == 9 { continue }
+        if c == 126 { i = n  continue }  // ~ terminator
+        if c == 122 && cnt == 0 {  // z = four zero bytes
+            if outlen + 4 <= cap {
+                poke_i8(buf, outlen, 0)
+                poke_i8(buf, outlen + 1, 0)
+                poke_i8(buf, outlen + 2, 0)
+                poke_i8(buf, outlen + 3, 0)
+                outlen = outlen + 4
+            }
+            continue
+        }
+        if c < 33 || c > 117 { continue }
+        acc = acc * 85 + (c - 33)
+        cnt = cnt + 1
+        if cnt == 5 {
+            if outlen + 4 <= cap {
+                poke_i8(buf, outlen, acc / 16777216 - (acc / 4294967296) * 256)
+                r1 := acc - acc / 16777216 * 16777216
+                poke_i8(buf, outlen + 1, r1 / 65536)
+                r2 := r1 - r1 / 65536 * 65536
+                poke_i8(buf, outlen + 2, r2 / 256)
+                poke_i8(buf, outlen + 3, r2 - r2 / 256 * 256)
+                outlen = outlen + 4
+            }
+            acc = 0
+            cnt = 0
+        }
+    }
+    if cnt > 1 {
+        // partial group: pad with u (84), emit cnt-1 bytes
+        pad := cnt
+        for pad < 5 {
+            acc = acc * 85 + 84
+            pad = pad + 1
+        }
+        emit := cnt - 1
+        b0 := acc / 16777216 - (acc / 4294967296) * 256
+        r1 := acc - acc / 16777216 * 16777216
+        b1 := r1 / 65536
+        r2 := r1 - r1 / 65536 * 65536
+        b2 := r2 / 256
+        b3 := r2 - r2 / 256 * 256
+        if emit > 0 && outlen < cap { poke_i8(buf, outlen, b0)  outlen = outlen + 1 }
+        if emit > 1 && outlen < cap { poke_i8(buf, outlen, b1)  outlen = outlen + 1 }
+        if emit > 2 && outlen < cap { poke_i8(buf, outlen, b2)  outlen = outlen + 1 }
+        if emit > 3 && outlen < cap { poke_i8(buf, outlen, b3)  outlen = outlen + 1 }
+    }
+    return ptr_bytes(buf, outlen)
+}
+
+// apply a stream's filter chain in decode order (ascii85 then flate for
+// the classic reportlab chain; either alone works too)
+func apply_filters(raw, fspec) {
+    out := raw
+    if bytes_index(fspec, bytes("ASCII85Decode"), 0) >= 0 {
+        out = ascii85_decode(out)
+    }
+    if bytes_index(fspec, bytes("FlateDecode"), 0) >= 0 {
+        out = zlib_decompress(out)
+    }
+    return out
 }
 
 // reify_pdf — turn a compressed PDF (xref streams / object streams) into an
@@ -562,8 +639,8 @@ func stream_bytes(b, x, num) {
     if byte_at(b, data_start) == 10 { data_start = data_start + 1 }
     raw := bytes_sub(b, data_start, data_start + length)
     fspan := dict_get(b, start, "Filter")
-    if fspan[0] >= 0 && bytes_index(bytes_sub(b, fspan[0], fspan[1]), bytes("FlateDecode"), 0) >= 0 {
-        return zlib_decompress(raw)
+    if fspan[0] >= 0 {
+        return apply_filters(raw, bytes_sub(b, fspan[0], fspan[1]))
     }
     return raw
 }
@@ -1086,10 +1163,39 @@ func render_string(content, ss, se, ishex, fonts, cur_font, font_size, scale, ph
         } else {
             code = byte_at(content, lb)
             lb = lb + 1
-            if t0 == 1 && lb < se {
+            if code == 92 && lb < se {
+                // escape sequence: simple escapes, octal codes, line continuation
+                ec := byte_at(content, lb)
+                lb = lb + 1
+                if ec == 110 { code = 10 }
+                if ec == 114 { code = 13 }
+                if ec == 116 { code = 9 }
+                if ec == 98 { code = 8 }
+                if ec == 102 { code = 12 }
+                if ec == 40 { code = 40 }
+                if ec == 41 { code = 41 }
+                if ec == 92 { code = 92 }
+                if ec >= 48 && ec <= 55 {
+                    // up to three octal digits total
+                    code = ec - 48
+                    dcount := 1
+                    for dcount < 3 && lb < se && byte_at(content, lb) >= 48 && byte_at(content, lb) <= 55 {
+                        code = code * 8 + (byte_at(content, lb) - 48)
+                        lb = lb + 1
+                        dcount = dcount + 1
+                    }
+                }
+                if ec == 10 || ec == 13 {
+                    // line continuation — swallow the newline (and a following lf)
+                    if ec == 13 && lb < se && byte_at(content, lb) == 10 { lb = lb + 1 }
+                    code = -1
+                }
+            }
+            if code >= 0 && t0 == 1 && lb < se {
                 code = code * 256 + byte_at(content, lb)
                 lb = lb + 1
             }
+            if code < 0 { continue }
         }
         csz := font_size * ctm_scale()
         size64 := int(csz * scale * 64.0)
@@ -1125,6 +1231,15 @@ func render_string(content, ss, se, ishex, fonts, cur_font, font_size, scale, ph
             }
         }
         adv := 0.0
+        ftadv := 0.0
+        if okr == 1 {
+            adv64 := peek_i64(metrics, 32)
+            if adv64 > 0 {
+                csc := ctm_scale()
+                if csc < 0.01 { csc = 1.0 }
+                ftadv = float(adv64) / 64.0 / scale / csc
+            }
+        }
         if t0 == 1 {
             wv := fonts[cur_font].dw
             scanw := 0
@@ -1142,6 +1257,7 @@ func render_string(content, ss, se, ishex, fonts, cur_font, font_size, scale, ph
                 adv = float(fonts[cur_font].widths[wi]) / 1000.0 * font_size
             }
         }
+        if adv == 0.0 && ftadv > 0.0 { adv = ftadv }
         tm_x = tm_x + adv
     }
     return tm_x
@@ -1412,6 +1528,33 @@ func render_pdf_page(path, page_wanted, scale) {
                     poke_bytes(p, 0, fbytes)
                     face = ms_face_new(p, len(fbytes))
                 }
+                if face < 0 {
+                    // base-14 fonts carry no font file — fall back to the
+                    // metric-compatible liberation family by BaseFont name
+                    bfspan := dict_get(b, fo_start, "BaseFont")
+                    bf := ""
+                    if bfspan[0] >= 0 { bf = slice_str(b, bfspan[0] + 1, bfspan[1]) }
+                    fam := "Sans"
+                    if bytes_index(bytes(bf), bytes("Times"), 0) >= 0 { fam = "Serif" }
+                    if bytes_index(bytes(bf), bytes("Courier"), 0) >= 0 { fam = "Mono" }
+                    sty := "Regular"
+                    bold := bytes_index(bytes(bf), bytes("Bold"), 0) >= 0
+                    ital := bytes_index(bytes(bf), bytes("Oblique"), 0) >= 0 || bytes_index(bytes(bf), bytes("Italic"), 0) >= 0
+                    if bold && ital { sty = "BoldItalic" }
+                    if bold && !ital { sty = "Bold" }
+                    if !bold && ital { sty = "Italic" }
+                    fp := "/usr/share/fonts/truetype/liberation2/Liberation" + fam + "-" + sty + ".ttf"
+                    sysfb := read_file_bytes(fp)
+                    if len(sysfb) == 0 {
+                        fp = "/usr/share/fonts/truetype/liberation/Liberation" + fam + "-" + sty + ".ttf"
+                        sysfb = read_file_bytes(fp)
+                    }
+                    if len(sysfb) > 0 {
+                        sp2 := alloc(len(sysfb))
+                        poke_bytes(sp2, 0, sysfb)
+                        face = ms_face_new(sp2, len(sysfb))
+                    }
+                }
                 enc := []string{}
                 espan := dict_get(b, fo_start, "Encoding")
                 if espan[0] >= 0 {
@@ -1506,6 +1649,7 @@ func render_pdf_page(path, page_wanted, scale) {
     // text state
     cur_font := -1
     font_size := 0.0
+    leading := 0.0
     tlm_x := 0.0
     tlm_y := 0.0
     tm_x := 0.0
@@ -1619,8 +1763,15 @@ func render_pdf_page(path, page_wanted, scale) {
                 tm_x = tlm_x
                 tm_y = tlm_y
             } else if op == "TD" && nargs >= 2 {
+                leading = 0.0 - of[nargs - 1]
                 tlm_x = tlm_x + of[nargs - 2]
                 tlm_y = tlm_y + of[nargs - 1]
+                tm_x = tlm_x
+                tm_y = tlm_y
+            } else if op == "TL" && nargs >= 1 {
+                leading = of[nargs - 1]
+            } else if op == "T*" {
+                tlm_y = tlm_y - leading
                 tm_x = tlm_x
                 tm_y = tlm_y
             } else if op == "Tm" && nargs >= 6 {

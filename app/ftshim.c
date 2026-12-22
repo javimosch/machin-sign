@@ -55,6 +55,7 @@ int64_t ms_raster(int64_t fi, int64_t code, int64_t size64, uint8_t* buf, int64_
     int w = (int)g->bitmap.width, h = (int)g->bitmap.rows;
     metrics[0] = w; metrics[1] = h;
     metrics[2] = g->bitmap_left; metrics[3] = g->bitmap_top;
+    metrics[4] = (int64_t)g->advance.x;
     // pitch may differ from width (alignment); copy row by row
     for (int y = 0; y < h; y++) {
         const uint8_t* src = g->bitmap.buffer + (size_t)y * (size_t)(g->bitmap.pitch < 0 ? -g->bitmap.pitch : g->bitmap.pitch);
@@ -153,6 +154,7 @@ int64_t ms_raster_gid(int64_t fi, int64_t gid, int64_t size64, uint8_t* buf, int
     int w = (int)g->bitmap.width, h = (int)g->bitmap.rows;
     metrics[0] = w; metrics[1] = h;
     metrics[2] = g->bitmap_left; metrics[3] = g->bitmap_top;
+    metrics[4] = (int64_t)g->advance.x;
     for (int y = 0; y < h; y++) {
         const uint8_t* src = g->bitmap.buffer + (size_t)y * (size_t)(g->bitmap.pitch < 0 ? -g->bitmap.pitch : g->bitmap.pitch);
         if (w * h <= 0) break;
