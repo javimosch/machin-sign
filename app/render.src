@@ -1830,6 +1830,22 @@ func render_pdf_page(path, page_wanted, scale) {
                 vfr = int(of[nargs - 1] * 255.0)
                 vfg = vfr
                 vfb = vfr
+            } else if (op == "sc" || op == "scn") && nargs >= 3 {
+                vfr = int(of[nargs - 3] * 255.0)
+                vfg = int(of[nargs - 2] * 255.0)
+                vfb = int(of[nargs - 1] * 255.0)
+            } else if (op == "sc" || op == "scn") && nargs >= 1 {
+                vfr = int(of[nargs - 1] * 255.0)
+                vfg = vfr
+                vfb = vfr
+            } else if (op == "SC" || op == "SCN") && nargs >= 3 {
+                sr = int(of[nargs - 3] * 255.0)
+                sg = int(of[nargs - 2] * 255.0)
+                sb = int(of[nargs - 1] * 255.0)
+            } else if (op == "SC" || op == "SCN") && nargs >= 1 {
+                sr = int(of[nargs - 1] * 255.0)
+                sg = sr
+                sb = sr
             } else if op == "RG" && nargs >= 3 {
                 sr = int(of[nargs - 3] * 255.0)
                 sg = int(of[nargs - 2] * 255.0)
