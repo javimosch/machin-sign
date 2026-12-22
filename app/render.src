@@ -151,13 +151,29 @@ func dict_get(b, start, key) {
 }
 
 func as_ref(b, vstart, vend) {
-    s := slice_str(b, vstart, vend)
-    parts := split(s, " ")
-    clean := []string{}
-    for _, p := range parts { if p != "" { clean = append(clean, p) } }
-    if len(clean) != 3 { return -1 }
-    if clean[2] != "R" { return -1 }
-    return parse_int(clean[0])
+    // references are three whitespace-separated tokens (n 0 R) — and some
+    // writers put every token on its own line, so scan byte-wise over any
+    // whitespace instead of splitting on literal spaces
+    toks := []int{}
+    ntok := 0
+    val0 := 0
+    pos := vstart
+    for pos < vend && ntok < 3 {
+        c := byte_at(b, pos)
+        if c == 32 || c == 10 || c == 13 || c == 9 {
+            pos = pos + 1
+        } else {
+            ts := pos
+            for pos < vend && byte_at(b, pos) != 32 && byte_at(b, pos) != 10 && byte_at(b, pos) != 13 && byte_at(b, pos) != 9 { pos = pos + 1 }
+            if ntok == 0 { val0 = parse_int(slice_str(b, ts, pos)) }
+            if ntok == 2 {
+                if slice_str(b, ts, pos) != "R" { return -1 }
+            }
+            ntok = ntok + 1
+        }
+    }
+    if ntok != 3 { return -1 }
+    return val0
 }
 
 
