@@ -670,6 +670,10 @@ type Font struct {
     widths []int
     face int      // freetype handle index, -1 until loaded
     enc []string   // per-code glyph names from /Encoding/Differences, "" = unmapped
+    type0 int      // 1 = CID font with Identity-H: codes are 2-byte CIDs == GIDs
+    wcid []int     // sparse cid widths: parallel arrays
+    ww []int
+    dw int         // default width (usually 1000)
 }
 
 // parse a /Differences array body into a 256-entry glyph-name table.
@@ -1065,20 +1069,38 @@ func render_string(content, ss, se, ishex, fonts, cur_font, font_size, scale, ph
     lb := ss
     for (ishex != 0 && hp < se) || (ishex == 0 && lb < se) {
         code := 0
+        t0 := 0
+        if cur_font >= 0 && cur_font < len(fonts) { t0 = fonts[cur_font].type0 }
         if ishex != 0 {
             hi := hexval(byte_at(content, hp))
             lo := hexval(byte_at(content, hp + 1))
             code = hi * 16 + lo
             hp = hp + 2
+            if t0 == 1 && hp + 1 < se {
+                // Identity-H: two bytes per code
+                hi2 := hexval(byte_at(content, hp))
+                lo2 := hexval(byte_at(content, hp + 1))
+                code = code * 256 + hi2 * 16 + lo2
+                hp = hp + 2
+            }
         } else {
             code = byte_at(content, lb)
             lb = lb + 1
+            if t0 == 1 && lb < se {
+                code = code * 256 + byte_at(content, lb)
+                lb = lb + 1
+            }
         }
         csz := font_size * ctm_scale()
         size64 := int(csz * scale * 64.0)
         okr := 0
         // difference-encoded fonts: code -> glyph name -> glyph index, no charmap
-        if len(fonts[cur_font].enc) > 0 && code >= 0 && code < 256 && fonts[cur_font].enc[code] != "" {
+        if t0 == 1 {
+            // Identity mapping: the code IS the glyph id
+            if code > 0 {
+                okr = ms_raster_gid(fonts[cur_font].face, code, size64, glyphbuf, metrics)
+            }
+        } else if len(fonts[cur_font].enc) > 0 && code >= 0 && code < 256 && fonts[cur_font].enc[code] != "" {
             gn := fonts[cur_font].enc[code]
             nb := alloc(len(gn) + 1)
             poke_bytes(nb, 0, bytes(gn))
@@ -1102,10 +1124,23 @@ func render_string(content, ss, se, ishex, fonts, cur_font, font_size, scale, ph
                 blit(target, tw, th, glyphbuf, gw, gh, px, py, vfr, vfg, vfb)
             }
         }
-        wi := code - fonts[cur_font].first
         adv := 0.0
-        if wi >= 0 && wi < len(fonts[cur_font].widths) {
-            adv = float(fonts[cur_font].widths[wi]) / 1000.0 * font_size
+        if t0 == 1 {
+            wv := fonts[cur_font].dw
+            scanw := 0
+            for scanw < len(fonts[cur_font].wcid) {
+                if fonts[cur_font].wcid[scanw] == code {
+                    wv = fonts[cur_font].ww[scanw]
+                    scanw = len(fonts[cur_font].wcid)
+                }
+                scanw = scanw + 1
+            }
+            adv = float(wv) / 1000.0 * font_size
+        } else {
+            wi := code - fonts[cur_font].first
+            if wi >= 0 && wi < len(fonts[cur_font].widths) {
+                adv = float(fonts[cur_font].widths[wi]) / 1000.0 * font_size
+            }
         }
         tm_x = tm_x + adv
     }
@@ -1273,10 +1308,98 @@ func render_pdf_page(path, page_wanted, scale) {
                 } else {
                     widths = parse_widths(b, wspan[0], wspan[1])
                 }
-                // font file: FontDescriptor -> FontFile2
+                // font descriptor — Type0 fonts redirect it to the descendant below
                 fdspan := dict_get(b, fo_start, "FontDescriptor")
                 fdref := as_ref(b, fdspan[0], fdspan[1])
                 fd_start := obj_start(b, x, fdref)
+                // Type0 composite fonts: widths/descriptor live on the CIDFont descendant
+                is_type0 := 0
+                subspan := dict_get(b, fo_start, "Subtype")
+                if subspan[0] >= 0 && slice_str(b, subspan[0] + 1, subspan[1]) == "Type0" { is_type0 = 1 }
+                wcid := []int{}
+                ww := []int{}
+                dw := 1000
+                if is_type0 == 1 {
+                    dfspan := dict_get(b, fo_start, "DescendantFonts")
+                    dfref := as_ref(b, dfspan[0], dfspan[1])
+                    if dfref >= 0 {
+                        // descendant array object: [ n 0 R ] — first ref inside
+                        dfo := obj_bytes(b, x, dfref)
+                        scan := 0
+                        cidref := -1
+                        for scan < len(dfo) - 3 {
+                            if byte_at(dfo, scan) >= 48 && byte_at(dfo, scan) <= 57 {
+                                num := int_at(dfo, scan)
+                                tail := skip_ws(dfo, scan + len(str(num)))
+                                if byte_at(dfo, tail) == 48 && byte_at(dfo, skip_ws(dfo, tail + 1)) == 82 {
+                                    cidref = num
+                                    scan = len(dfo)
+                                } else { scan = scan + 1 }
+                            } else { scan = scan + 1 }
+                        }
+                        if cidref >= 0 {
+                            cid_start := obj_start(b, x, cidref)
+                            fdspan = dict_get(b, cid_start, "FontDescriptor")
+                            fdref = as_ref(b, fdspan[0], fdspan[1])
+                            fd_start = obj_start(b, x, fdref)
+                            dwspan := dict_get(b, cid_start, "DW")
+                            if dwspan[0] >= 0 { dw = int_at(b, dwspan[0]) }
+                            cspan := dict_get(b, cid_start, "W")
+                            wref2 := as_ref(b, cspan[0], cspan[1])
+                            wdata := bytes("")
+                            if wref2 >= 0 {
+                                wdata = obj_bytes(b, x, wref2)
+                            } else if cspan[0] >= 0 {
+                                wdata = bytes_sub(b, cspan[0], cspan[1])
+                            }
+                            // /W format: cid [w w w]  or  cidfirst cidlast w — repeated
+                            if len(wdata) > 0 {
+                                wp := bytes_index(wdata, bytes("["), 0)
+                                // parse after the array-open of the /W value itself
+                                posw := wp + 1
+                                for posw < len(wdata) - 1 {
+                                    posw = skip_ws(wdata, posw)
+                                    cw := byte_at(wdata, posw)
+                                    if cw >= 48 && cw <= 57 {
+                                        c1 := int_at(wdata, posw)
+                                        posw = skip_ws(wdata, posw + len(str(c1)))
+                                        nw := byte_at(wdata, posw)
+                                        if nw == 91 {
+                                            // array form: c1 [w0 w1 ...]
+                                            posw = posw + 1
+                                            idx := 0
+                                            for posw < len(wdata) && byte_at(wdata, posw) != 93 {
+                                                posw = skip_ws(wdata, posw)
+                                                if byte_at(wdata, posw) == 93 { break }
+                                                if byte_at(wdata, posw) >= 48 && byte_at(wdata, posw) <= 57 {
+                                                    wv := int_at(wdata, posw)
+                                                    wcid = append(wcid, c1 + idx)
+                                                    ww = append(ww, wv)
+                                                    posw = posw + len(str(wv))
+                                                    idx = idx + 1
+                                                } else { posw = posw + 1 }
+                                            }
+                                            posw = posw + 1
+                                        } else if nw >= 48 && nw <= 57 {
+                                            // range form: c1 c2 w
+                                            c2 := int_at(wdata, posw)
+                                            posw = skip_ws(wdata, posw + len(str(c2)))
+                                            wv2 := int_at(wdata, posw)
+                                            posw = posw + len(str(wv2))
+                                            ci := c1
+                                            for ci <= c2 {
+                                                wcid = append(wcid, ci)
+                                                ww = append(ww, wv2)
+                                                ci = ci + 1
+                                            }
+                                        } else { posw = posw + 1 }
+                                    } else { posw = posw + 1 }
+                                }
+                            }
+                        }
+                    }
+                }
+                // font file: FontDescriptor -> FontFile2
                 ff := dict_get(b, fd_start, "FontFile2")
                 if ff[0] < 0 { ff = dict_get(b, fd_start, "FontFile3") }
                 if ff[0] < 0 { ff = dict_get(b, fd_start, "FontFile") }
@@ -1304,7 +1427,7 @@ func render_pdf_page(path, page_wanted, scale) {
                         enc = parse_differences(bytes_sub(edata, di + 12, len(edata)))
                     }
                 }
-                fnt := Font{name: fname, first: fc, widths: widths, face: face, enc: enc}
+                fnt := Font{name: fname, first: fc, widths: widths, face: face, enc: enc, type0: is_type0, wcid: wcid, ww: ww, dw: dw}
                 fonts = append(fonts, fnt)
                 ign_f := write(2, "font " + fname + " face=" + str(face) + "\n")
             }
@@ -1408,9 +1531,17 @@ func render_pdf_page(path, page_wanted, scale) {
     rendered := 0
     missing := 0
 
+    lastpos := -1
     for pos < n {
         pos = skip_ws(content, pos)
         if pos >= n { break }
+        if pos == lastpos {
+            cs0 := pos - 40
+            if cs0 < 0 { cs0 = 0 }
+            ign_st := write(2, "STALL at " + str(pos) + " byte " + str(byte_at(content, pos)) + " ctx " + slice_str(content, cs0, pos + 40) + "\n")
+            pos = pos + 1
+        }
+        lastpos = pos
         c := byte_at(content, pos)
         if c == 37 {  // comment
             for pos < n && byte_at(content, pos) != 10 { pos = pos + 1 }
@@ -1421,7 +1552,15 @@ func render_pdf_page(path, page_wanted, scale) {
             os_ = append(os_, pos + 1)
             oe = append(oe, e)
             pos = e
-        } else if c == 60 && byte_at(content, pos + 1) != 60 {  // hex string
+        } else if c == 60 && byte_at(content, pos + 1) == 60 {  // inline dict operand
+            e := skip_value(content, pos)
+            if e < 0 { e = pos + 2 }
+            ok = append(ok, 5)
+            of = append(of, 0.0)
+            os_ = append(os_, pos)
+            oe = append(oe, e)
+            pos = e
+        } else if c == 60 {  // hex string
             e := pos + 1
             for e < n && byte_at(content, e) != 62 { e = e + 1 }
             ok = append(ok, 2)
