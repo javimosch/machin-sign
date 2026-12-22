@@ -623,11 +623,10 @@ func try_save() {
     h := state_f("sigh", 55.0)
     appearance := ""
     typed := false
-    signer := ""
+    signer := state_str("signame", "")
     if form == "drawn" {
         appearance = appearance_from_strokes(w, h)
     } else {
-        signer = state_str("signame", "")
         appearance = appearance_from_text(signer, w, h)
         typed = true
     }
@@ -685,6 +684,28 @@ func pad_view() {
     card_begin(680.0, "Your signature")
         text("Drawn once, reused across documents. It stays on this computer.", 12.0)
         fg(C_MUTED)
+        profs := prof_list()
+        if len(profs) > 0 {
+            row()
+            gap(8.0)
+            align(A_CENTER)
+                text("Saved:", 12.0)
+                fg(C_MUTED)
+                pi := 0
+                for pi < len(profs) {
+                    pc := row()
+                    padxy(10.0, 6.0)
+                    radius(7.0)
+                    bg(C_BG)
+                    border(1.0, C_BORDER)
+                    if hovered(pc) { bg(C_SURFACE)  mdk_cursor(2) }
+                    text(profs[pi], 13.0)
+                    end()
+                    if clicked(pc) { prof_pick(profs[pi]) }
+                    pi = pi + 1
+                }
+            end()
+        }
         row()
         gap(8.0)
             dt := row()
@@ -787,6 +808,8 @@ func pad_draw_canvas() {
 }
 
 func pad_accept() {
+    nm := trim(state_str("typenm", ""))
+    if nm == "" { nm = "Me" }
     if state_str("padtab", "draw") == "draw" {
         if sig_empty() {
             set_str("errmsg", "Draw your signature first — a few strokes are enough.")
@@ -794,21 +817,40 @@ func pad_accept() {
             return
         }
         sig_save()
+        prof_save(nm, "drawn", sig_data())
         set_str("sigform", "drawn")
-        set_int("sigrev", state_int("sigrev", 0) + 1)
     } else {
-        nm := trim(state_str("typenm", ""))
-        if nm == "" {
+        if trim(state_str("typenm", "")) == "" {
             set_str("errmsg", "Type your name first.")
             modal("error")
             return
         }
         make_dirs_sign(data_dir_sign())
         x := write_file(data_dir_sign() + "/signer-name.txt", nm)
+        prof_save(nm, "typed", sig_data())
         set_str("sigform", "typed")
-        set_str("signame", nm)
-        set_int("sigrev", state_int("sigrev", 0) + 1)
     }
+    set_str("signame", nm)
+    make_dirs_sign(data_dir_sign())
+    x2 := write_file(data_dir_sign() + "/last-signer.txt", nm)
+    set_int("sigrev", state_int("sigrev", 0) + 1)
+    set_int("padinit", 0)
+    close_modal()
+    set_int("armed", 1)
+}
+
+// pick a saved family member's signature — load it and use it right away
+func prof_pick(name) {
+    form, strokes := prof_read(name)
+    if form == "" { return }
+    set_str("typenm", name)
+    set_str("signame", name)
+    sig_set(strokes)
+    set_str("sigform", form)
+    if form == "drawn" { sig_save() }
+    x := write_file(data_dir_sign() + "/signer-name.txt", name)
+    x2 := write_file(data_dir_sign() + "/last-signer.txt", name)
+    set_int("sigrev", state_int("sigrev", 0) + 1)
     set_int("padinit", 0)
     close_modal()
     set_int("armed", 1)
@@ -1051,13 +1093,34 @@ func first_run() {
     if state_int("booted", 0) == 1 { return }
     set_int("booted", 1)
     if env("SIGN_SPOTS") != "" { g_testing = 1 }
-    // restore a reusable signature
-    if sig_exists() {
-        sig_load()
-        set_str("sigform", "drawn")
+    // restore a reusable signature — multi-signer profiles, with migration
+    // from the single-signer files of v0.1/0.2
+    last := trim(read_file(data_dir_sign() + "/last-signer.txt"))
+    if last == "" {
+        nm0 := trim(read_file(data_dir_sign() + "/signer-name.txt"))
+        if sig_exists() || nm0 != "" {
+            if nm0 == "" { nm0 = "Me" }
+            form0 := "typed"
+            if sig_exists() { form0 = "drawn" }
+            sig_load()
+            prof_save(nm0, form0, sig_data())
+            last = nm0
+        }
     }
-    nm := read_file(data_dir_sign() + "/signer-name.txt")
-    if trim(nm) != "" { set_str("signame", trim(nm)) }
+    if last != "" && prof_exists(last) {
+        form, strokes := prof_read(last)
+        set_str("typenm", last)
+        set_str("signame", last)
+        sig_set(strokes)
+        if form != "" { set_str("sigform", form) }
+    } else {
+        if sig_exists() {
+            sig_load()
+            set_str("sigform", "drawn")
+        }
+        nm := read_file(data_dir_sign() + "/signer-name.txt")
+        if trim(nm) != "" { set_str("signame", trim(nm)) }
+    }
     arg := argument()
     if arg != "" && file_size(arg) >= 0 && file_ext(arg) == "pdf" {
         open_pdf(arg)
@@ -1126,7 +1189,7 @@ func view() {
     if m == "pad" {
         // the type tab needs a text field inside the tree: draw the card, then input
         pad_view()
-        if state_str("padtab", "draw") == "type" {
+        if true {
             ic := col()
             width(420.0)
             align(A_STRETCH)

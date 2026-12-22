@@ -105,6 +105,82 @@ func sig_load() {
 
 func sig_exists() { return file_size(sig_file()) > 4 }
 
+// ---- multi-signer profiles (families share a computer) --------------------
+// one file per person in signatures/<slug>.txt:
+//   line 1:  name:<display name>
+//   line 2:  form:drawn|typed
+//   rest:    strokes in the signature.txt format (empty for typed-only)
+
+func prof_dir() { return data_dir_sign() + "/signatures" }
+
+func prof_slug(name) {
+    s := trim(name)
+    up := bytes("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+    lo := bytes("abcdefghijklmnopqrstuvwxyz")
+    out := ""
+    i := 0
+    for i < len(s) {
+        c := slice_str(bytes(s), i, i + 1)
+        hit := bytes_index(up, bytes(c), 0)
+        if hit >= 0 { c = slice_str(lo, hit, hit + 1) }
+        if c >= "a" && c <= "z" || c >= "0" && c <= "9" { out = out + c } else { out = out + "-" }
+        i = i + 1
+    }
+    for has_suffix(out, "-") && len(out) > 1 { out = slice_str(bytes(out), 0, len(out) - 1) }
+    if out == "" || out == "-" { out = "signer" }
+    return out
+}
+
+func prof_path(slug) { return prof_dir() + "/" + slug + ".txt" }
+
+// display names of all saved profiles, sorted
+func prof_list() {
+    out := []string{}
+    if is_dir(prof_dir()) == false { return out }
+    names := sort(list_dir(prof_dir()))
+    i := 0
+    for i < len(names) {
+        if has_suffix(names[i], ".txt") {
+            body := read_file(prof_dir() + "/" + names[i])
+            lines := split(body, "\n")
+            if len(lines) > 0 && len(lines[0]) > 5 {
+                if slice_str(bytes(lines[0]), 0, 5) == "name:" {
+                    out = append(out, trim(slice_str(bytes(lines[0]), 5, len(lines[0]))))
+                }
+            }
+        }
+        i = i + 1
+    }
+    return out
+}
+
+func prof_save(name, form, strokes) {
+    make_dirs_sign(prof_dir())
+    slug := prof_slug(name)
+    body := "name:" + trim(name) + "\nform:" + form + "\n" + strokes
+    x := write_file(prof_path(slug), body)
+}
+
+// returns the form; strokes+name land in the state store via the caller
+func prof_read(name) (form, strokes) {
+    body := read_file(prof_path(prof_slug(name)))
+    if body == "" { return "", "" }
+    lines := split(body, "\n")
+    form = ""
+    strokes = ""
+    if len(lines) > 1 && len(lines[1]) > 5 {
+        if slice_str(bytes(lines[1]), 0, 5) == "form:" { form = trim(slice_str(bytes(lines[1]), 5, len(lines[1]))) }
+    }
+    i := 2
+    for i < len(lines) {
+        if trim(lines[i]) != "" { strokes = strokes + trim(lines[i]) + "\n" }
+        i = i + 1
+    }
+    return form, strokes
+}
+
+func prof_exists(name) { return file_size(prof_path(prof_slug(name))) > 8 }
+
 // ---- PDF appearance: vector strokes inside BBox [0 0 w h] (y-up!) ----
 func appearance_from_strokes(w, h) {
     bx0, by0, bx1, by1 := sig_bounds()
