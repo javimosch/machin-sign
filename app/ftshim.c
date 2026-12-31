@@ -164,6 +164,7 @@ int64_t ms_raster_gid(int64_t fi, int64_t gid, int64_t size64, uint8_t* buf, int
 }
 
 // ---- image decoding (stb_image, vendored) ----
+#define STB_IMAGE_STATIC
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_NO_PSD
 #define STBI_NO_TGA
