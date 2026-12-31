@@ -12,7 +12,7 @@ extern "c" {
     fn getpid() i32
 }
 
-var VERSION_APP = "0.1.0"
+var VERSION_APP = "0.1.1"
 var INK = 0x18183CFF
 var PAPER = 0xFFFFFFFF
 
